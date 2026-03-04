@@ -9,6 +9,8 @@
 
 #include <random>
 
+#include <sys/socket.h>
+
 namespace emilua {
 
 class ipc_actor_badinjector_plugin : native_module
@@ -158,6 +160,7 @@ int ipc_actor_badinjector_plugin::socketpairfds[2];
 
 inline void set_as_blocking(int fd)
 {
+#ifndef MSG_DONTWAIT
     int flags = fcntl(fd, F_GETFL);
     if (flags == -1) {
         perror("F_GETFL");
@@ -168,6 +171,7 @@ inline void set_as_blocking(int fd)
         perror("F_SETFL");
         std::exit(1);
     }
+#endif // !defined(MSG_DONTWAIT)
 }
 
 void ipc_actor_badinjector_plugin::init_appctx(
