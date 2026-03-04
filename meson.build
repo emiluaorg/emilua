@@ -491,6 +491,7 @@ else
                 libcap,
                 luajit,
                 boost,
+                asio,
                 fmt,
             ],
             include_directories : include_directories(incdir),
