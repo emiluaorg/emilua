@@ -16,10 +16,6 @@
 #include <cerrno>
 #include <cstdio>
 
-namespace emilua {
-volatile bool has_libc_service = true;
-} // namespace emilua
-
 extern "C" {
 
 extern int __open(const char *file, int oflag, ...);

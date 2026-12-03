@@ -448,12 +448,21 @@ elif host_machine.system() != 'windows'
     libc_service_src += 'src/posix/libc_service.cpp'
 endif
 
+libc_service_dynamic_link = (
+    libc_service_src.length() != 0 and
+    get_option('default_library') == 'shared' and
+    not ('-static' in get_option('cpp_link_args')) and
+    meson.get_compiler('cpp').has_link_argument(
+        '-Wl,--push-state,--no-as-needed',
+    )
+)
+
 if libc_service_src.length() == 0
     libemilua_libc_service_dep = dependency('', required : false)
 else
     libemilua_libc_service = library(
         'emilua-libc-service',
-        libc_service_src,
+        libc_service_src + ['src/libc_service_init.cpp'],
         override_options : ['b_lundef=false'],
         dependencies : [ boost ],
         include_directories : include_directories(incdir),
@@ -462,10 +471,35 @@ else
         install : true,
     )
 
-    libemilua_libc_service_dep = declare_dependency(
-        dependencies : [ libemilua_dep ],
-        objects : libemilua_libc_service.extract_all_objects(),
-    )
+    if libc_service_dynamic_link
+        # libc_service interposes libc symbols. Force its inclusion into NEEDED
+        # with a scoped no-as-needed group so its definitions override libc's
+        # ones instead of the library being discarded[1]. link_with preserves
+        # the build dependency; the full path is repeated because Meson places
+        # link_args after libraries.
+        #
+        # [1] https://stackoverflow.com/a/79204761/883113
+        libemilua_libc_service_dep = declare_dependency(
+            dependencies : [ libemilua_dep ],
+            link_with : [ libemilua_libc_service ],
+            link_args : [
+                '-Wl,--push-state,--no-as-needed',
+                libemilua_libc_service.full_path(),
+                '-Wl,--pop-state',
+            ],
+        )
+        libc_service_pc_libraries = [
+            '-Wl,--push-state,--no-as-needed',
+            libemilua_libc_service,
+            '-Wl,--pop-state',
+        ]
+    else
+        libemilua_libc_service_dep = declare_dependency(
+            dependencies : [ libemilua_dep ],
+            objects : libemilua_libc_service.extract_all_objects(),
+        )
+        libc_service_pc_libraries = [ libemilua_libc_service ]
+    endif
 
     if not ('-static' in get_option('cpp_link_args'))
         preload_libc_src = [
@@ -686,12 +720,12 @@ pkgconfig.generate(
 
 if libc_service_src.length() != 0
     pkgconfig.generate(
-        libemilua_libc_service,
         filebase : 'emilua_libc_service',
         name : 'Emilua\'s default libc overriders for ambient authority',
         description : 'in sandboxed mode, we forward requests to process ' +
             'outside the sandbox',
         requires : ['emilua'],
+        libraries : libc_service_pc_libraries,
     )
 
     if not ('-static' in get_option('cpp_link_args'))
