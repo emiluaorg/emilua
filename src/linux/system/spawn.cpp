@@ -14,6 +14,7 @@ EMILUA_GPERF_DECLS_BEGIN(includes)
 
 #include <sys/capability.h>
 #include <sys/prctl.h>
+#include <sys/syscall.h>
 #include <sys/wait.h>
 #include <grp.h>
 

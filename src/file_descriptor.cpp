@@ -18,6 +18,7 @@ EMILUA_GPERF_DECLS_BEGIN(includes)
 
 #if BOOST_OS_LINUX
 #include <sys/capability.h>
+#include <sys/syscall.h>
 #include <emilua/system.hpp>
 #include <linux/kcmp.h>
 #endif // BOOST_OS_LINUX

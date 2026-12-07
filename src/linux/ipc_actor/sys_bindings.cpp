@@ -9,6 +9,7 @@ EMILUA_GPERF_DECLS_BEGIN(includes)
 #include <sys/capability.h>
 #include <sys/mount.h>
 #include <sys/prctl.h>
+#include <sys/syscall.h>
 
 #include <linux/securebits.h>
 #include <linux/seccomp.h>
