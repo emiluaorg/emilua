@@ -315,6 +315,9 @@ void vm_context::fiber_epilogue(int resume_result)
     assert(valid_);
     assert(current_fiber_ != async_event_thread_);
     if (lua_errmem || failed_cleanup_handler_coro || exit_request) {
+        if (!exit_request && is_master()) {
+            appctx.exit_code = 1;
+        }
         close();
         return;
     }
