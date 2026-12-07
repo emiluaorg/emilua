@@ -441,6 +441,9 @@ if host_machine.system() == 'linux'
             '__GNU_LIBRARY__', prefix : '#include <cstddef>')
     )
         libc_service_src += 'src/linux/glibc/libc_service.cpp'
+    # musl defines no identifying preprocessor macro of its own.
+    elif meson.get_compiler('cpp').has_header('bits/alltypes.h')
+        libc_service_src += 'src/linux/musl/libc_service.cpp'
     endif
 elif host_machine.system() == 'freebsd'
     libc_service_src += 'src/freebsd/libc_service.cpp'
