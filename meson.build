@@ -450,7 +450,10 @@ libemilua_main_dep = declare_dependency(
 
 libc_service_src = []
 
-if host_machine.system() == 'linux'
+if meson.get_compiler('cpp').has_define(
+    '__BIONIC__', prefix : '#include <sys/cdefs.h>')
+    libc_service_src += 'src/linux/bionic/libc_service.cpp'
+elif host_machine.system() == 'linux'
     if (
         meson.get_compiler('cpp').has_define(
             '__GLIBC__', prefix : '#include <cstddef>') or
@@ -484,7 +487,7 @@ else
         'emilua-libc-service',
         libc_service_src + ['src/libc_service_init.cpp'],
         override_options : ['b_lundef=false'],
-        dependencies : [ boost ],
+        dependencies : [ boost, libdl ],
         include_directories : include_directories(incdir),
         implicit_include_directories : false,
         version : meson.project_version(),
@@ -550,6 +553,7 @@ else
                 boost,
                 asio,
                 fmt,
+                libdl,
             ],
             include_directories : include_directories(incdir),
             implicit_include_directories : false,
