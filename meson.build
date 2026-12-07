@@ -9,6 +9,9 @@ project(
 pkgconfig = import('pkgconfig')
 fs = import('fs')
 
+is_linux = host_machine.system() in ['linux', 'android']
+platform = host_machine.system() == 'android' ? 'linux' : host_machine.system()
+
 # https://github.com/mesonbuild/meson/issues/2320
 subdir('include/emilua')
 
@@ -22,7 +25,7 @@ boost_modules = [
     'nowide',
 ]
 
-if host_machine.system() == 'linux'
+if is_linux
     boost_modules += 'context'
 endif
 
@@ -110,7 +113,7 @@ else
     liburing = dependency('', required : false)
 endif
 
-if host_machine.system() == 'linux'
+if is_linux
     if get_option('thread_support_level') >= 1
         libcap = [dependency('libcap'), dependency('libpsx')]
     else
@@ -273,7 +276,7 @@ src = [
     'src/tls.cpp',
     'src/ip.cpp',
 
-    'src' / host_machine.system() / 'system/spawn.cpp',
+    'src' / platform / 'system/spawn.cpp',
 ]
 
 bytecode_src = [
@@ -354,12 +357,12 @@ if host_machine.system() != 'windows'
         'src/ipc_actor.cpp',
         'src/libc_service.cpp',
         'src/proc_set_libc_service.cpp',
-        'src' / host_machine.system() / 'ipc_actor/sys_bindings.cpp',
+        'src' / platform / 'ipc_actor/sys_bindings.cpp',
         'src/ambient_authority.cpp',
     ]
 endif
 
-if host_machine.system() == 'linux'
+if is_linux
     src += 'src/linux/landlock.cpp'
 endif
 
@@ -525,10 +528,10 @@ else
         ]
 
         preload_libc_gperf_src = [
-            'src' / host_machine.system() / 'ipc_actor/sys_bindings.cpp',
+            'src' / platform / 'ipc_actor/sys_bindings.cpp',
         ]
 
-        if host_machine.system() == 'linux'
+        if is_linux
             preload_libc_gperf_src += 'src/linux/landlock.cpp'
         endif
 
@@ -1368,7 +1371,7 @@ if get_option('enable_tests')
         }
     endif
 
-    if host_machine.system() == 'linux'
+    if is_linux
         tests +=  {
             'module_system2' : [
                 # EIO on /proc/self/mem is a Linux trick
