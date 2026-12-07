@@ -3,6 +3,7 @@
 
 EMILUA_GPERF_DECLS_BEGIN(includes)
 #include <boost/predef/library/std.h>
+#include <boost/predef/platform/android.h>
 
 #include <iostream>
 #include <new>
@@ -65,6 +66,9 @@ EMILUA_GPERF_DECLS_BEGIN(includes)
 #if EMILUA_CONFIG_ENABLE_PLUGINS
 #include <boost/preprocessor/stringize.hpp>
 #include <boost/dll.hpp>
+# if BOOST_PLAT_ANDROID
+#include <android/dlext.h>
+# endif // BOOST_PLAT_ANDROID
 #endif // EMILUA_CONFIG_ENABLE_PLUGINS
 
 #if EMILUA_CONFIG_ENABLE_FILE_IO
@@ -557,7 +561,7 @@ static native_module& load_native_module(
 
 #if BOOST_OS_UNIX
     if (fd != -1) {
-# if BOOST_OS_LINUX
+# if BOOST_OS_LINUX && !BOOST_PLAT_ANDROID
         auto natmod = dll::import_symbol<native_module>(
             fs::path{"/proc/self/fd"} / std::to_string(fd),
             BOOST_PP_STRINGIZE(EMILUA_PLUGIN_SYMBOL));
@@ -574,10 +578,19 @@ static native_module& load_native_module(
             // /proc/self/fd-based path later.
             dirfd = -1;
         }
-# else // BOOST_OS_LINUX
+# else // BOOST_OS_LINUX && !BOOST_PLAT_ANDROID
         std::shared_ptr<void> raw;
         {
+#  if BOOST_PLAT_ANDROID
+            android_dlextinfo extinfo = {};
+            extinfo.flags = ANDROID_DLEXT_USE_LIBRARY_FD;
+            extinfo.library_fd = fd;
+            auto module_name = dll::shared_library::decorate(module_id);
+            void* handle = android_dlopen_ext(
+                module_name.c_str(), RTLD_LAZY | RTLD_LOCAL, &extinfo);
+#  else // BOOST_PLAT_ANDROID
             void* handle = fdlopen(fd, RTLD_LAZY | RTLD_LOCAL);
+#  endif // BOOST_PLAT_ANDROID
             if (handle == nullptr) {
                 throw std::runtime_error{dlerror()};
             }
@@ -589,7 +602,7 @@ static native_module& load_native_module(
         }
         std::shared_ptr<native_module> natmod{
             std::move(raw), static_cast<native_module*>(s)};
-# endif // BOOST_OS_LINUX
+# endif // BOOST_OS_LINUX && !BOOST_PLAT_ANDROID
         cache_registry.emplace(
             std::piecewise_construct, std::forward_as_tuple(module_id),
             std::forward_as_tuple(natmod));
