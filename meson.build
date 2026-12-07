@@ -132,6 +132,20 @@ else
     ssl = dependency('openssl', version : '>=1.1.1')
 endif
 
+fully_static_build = '-static' in get_option('cpp_link_args')
+cpp_link_args_without_static = []
+foreach e : get_option('cpp_link_args')
+    if e not in ['-static']
+        cpp_link_args_without_static += e
+    endif
+endforeach
+
+# Target overrides for cpp_link_args are only honoured since Meson 1.13.0.
+# https://github.com/mesonbuild/meson/issues/14101
+build_preload_libc = (
+    not fully_static_build or meson.version().version_compare('>=1.13.0')
+)
+
 emiluabcxxd = executable(
     'luabcxxd',
     'tool/luabcxxd.cpp',
@@ -454,7 +468,7 @@ endif
 libc_service_dynamic_link = (
     libc_service_src.length() != 0 and
     get_option('default_library') == 'shared' and
-    not ('-static' in get_option('cpp_link_args')) and
+    not fully_static_build and
     meson.get_compiler('cpp').has_link_argument(
         '-Wl,--push-state,--no-as-needed',
     )
@@ -504,7 +518,7 @@ else
         libc_service_pc_libraries = [ libemilua_libc_service ]
     endif
 
-    if not ('-static' in get_option('cpp_link_args'))
+    if build_preload_libc
         preload_libc_src = [
             'src/open_posix_libs.cpp',
             'src/preload_libc.cpp',
@@ -523,6 +537,9 @@ else
             libc_service_src,
             preload_libc_src,
             gperf_gen.process(preload_libc_gperf_src),
+            override_options : {
+                'cpp_link_args' : cpp_link_args_without_static,
+            },
             dependencies : [
                 cereal,
                 libcap,
@@ -731,7 +748,7 @@ if libc_service_src.length() != 0
         libraries : libc_service_pc_libraries,
     )
 
-    if not ('-static' in get_option('cpp_link_args'))
+    if build_preload_libc
         pkgconfig.generate(
             filebase : 'emilua_preload_libc',
             name : 'Emilua\'s LD_PRELOAD for ambient authority',
@@ -769,7 +786,7 @@ if get_option('enable_tests')
         tests_env += ('APPVEYOR_FIXUP=' +
             meson.current_source_dir() / 'test' / 'force_windows.awk')
     else
-        if not ('-static' in get_option('cpp_link_args'))
+        if build_preload_libc
             tests_env += ('EMILUA_PRELOAD_LIBC_PATH=' +
                 libemilua_preload_libc.full_path())
         endif
@@ -1134,9 +1151,9 @@ if get_option('enable_tests')
                 'libc_service_lstat2',
                 'libc_service_lstat3',
             ] +
-            (('-static' in get_option('cpp_link_args')) ? [] : [
+            (build_preload_libc ? [
                 'libc_service_cat',
-            ]) +
+            ] : []) +
             (get_option('enable_io_uring') ? [] : [
                 'libc_service_connect',
                 'libc_service_connect2',
