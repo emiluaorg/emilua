@@ -1,3 +1,4 @@
+# exit-code: 0
 secondary fiber spawned
 secondary fiber starts
 Fiber 0x1 panicked: 'tag'

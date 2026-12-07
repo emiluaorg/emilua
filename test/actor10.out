@@ -1,3 +1,4 @@
+# exit-code: 0
 Main fiber from VM 0x1 panicked: 'Channel closed'
 stack traceback:
 	[string "?"]: in function 'receive'

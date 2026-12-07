@@ -1,6 +1,14 @@
 BEGIN {
     FS = "\n"
 
+    # Skip the test metadata header. The runner validates it and checks the
+    # exit status independently from the output comparison performed here.
+    if ((getline header <(TEST ".out")) != 1) {
+        printf "Error while reading %s.out header: %s\n", TEST, ERRNO \
+            >"/dev/stderr"
+        exit 1
+    }
+
     normalize_path_bin = ENVIRON["NORMALIZE_PATH_BIN"]
     if (PROCINFO["platform"] == "mingw") {
         gsub(/\\/, "/", normalize_path_bin)

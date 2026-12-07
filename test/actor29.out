@@ -1,3 +1,4 @@
+# exit-code: 0
 Main fiber from VM 0x1 panicked: 'ENOTSUP'
 stack traceback:
 	input.lua:5: in main chunk

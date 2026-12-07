@@ -1,3 +1,4 @@
+# exit-code: 1
 Main fiber from VM 0x1 panicked: 'Broadcast the address before attempting to receive on it'
 stack traceback:
 	[string "?"]: in function 'receive'

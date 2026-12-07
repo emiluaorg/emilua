@@ -1,3 +1,4 @@
+# exit-code: 1
 Main fiber from VM 0x1 panicked: 'Cannot have a module with this name'
 stack traceback:
 	input.lua:6: in main chunk

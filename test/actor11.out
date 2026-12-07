@@ -1,3 +1,4 @@
+# exit-code: 1
 false
 Main fiber from VM 0x1 panicked: 'Channel closed'
 stack traceback:

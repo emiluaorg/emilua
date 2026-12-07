@@ -1,3 +1,4 @@
+# exit-code: 1
 Main fiber from VM 0x1 panicked: 'input_foo.lua:1: unexpected symbol near '/''
 stack traceback:
 	[string "?"]: in function 'require'

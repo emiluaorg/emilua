@@ -1,3 +1,4 @@
+# exit-code: 1
 Main fiber from VM 0x1 panicked: 'EPERM within a forbid-suspend block'
 stack traceback:
 	input.lua:8: in main chunk

@@ -1,3 +1,4 @@
+# exit-code: 1
 Main fiber from VM 0x1 panicked: 'EIO'
 stack traceback:
 	[string "?"]: in function 'require'

@@ -1,1 +1,2 @@
+# exit-code: 0
 VM 0x1 forcibly closed due to error raised on cleanup handler from coroutine 0x1
