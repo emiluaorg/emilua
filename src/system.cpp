@@ -2423,12 +2423,35 @@ static int system_getgroups(lua_State* L)
     std::vector<gid_t> ret;
     int len = -1;
 
-    // other threads could be modifying the list
-    // so we loop until it succeeds
-    while (len == -1) {
-        len = getgroups(0, NULL);
-        ret.resize(len);
-        len = getgroups(len, ret.data());
+    // Other threads could be modifying the list, so loop until the second call
+    // returns a list that fits the buffer sized by the first call.
+    for (;;) {
+        int size = getgroups(0, NULL);
+        if (size == -1)
+            break;
+
+        ret.resize(static_cast<std::size_t>(size));
+        len = getgroups(size, ret.data());
+        if (len == -1) {
+            if (errno == EINVAL)
+                continue;
+            break;
+        }
+        if (len > size)
+            continue;
+
+        ret.resize(static_cast<std::size_t>(len));
+#if BOOST_OS_BSD_FREE && __FreeBSD__ < 15
+        // Before FreeBSD 15, getgroups() returned the effective GID first.
+        if (!ret.empty())
+            ret.erase(ret.begin());
+#endif // BOOST_OS_BSD_FREE && __FreeBSD__ < 15
+        len = static_cast<int>(ret.size());
+        break;
+    }
+    if (len == -1) {
+        push(L, std::error_code{errno, std::system_category()});
+        return lua_error(L);
     }
 
     lua_createtable(L, /*narr=*/len, /*nrec=*/0);
@@ -2449,6 +2472,13 @@ static int system_setgroups(lua_State* L)
 
     luaL_checktype(L, 1, LUA_TTABLE);
     std::vector<gid_t> groups;
+#if BOOST_OS_BSD_FREE && __FreeBSD__ < 15
+    // Before FreeBSD 15, setgroups() consumed the first array element as the
+    // effective GID and only installed the remaining elements as supplementary
+    // groups. Preserve the effective GID and pass every requested group. The
+    // same adjusted arguments are forwarded to the IPC actor service.
+    groups.emplace_back(::getegid());
+#endif // BOOST_OS_BSD_FREE && __FreeBSD__ < 15
     for (int i = 0 ;; ++i) {
         lua_rawgeti(L, 1, i + 1);
         switch (lua_type(L, -1)) {

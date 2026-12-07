@@ -1488,6 +1488,13 @@ int system_spawn(lua_State* L)
         break;
     case LUA_TTABLE:
         extra_groups.emplace();
+#if __FreeBSD__ < 15
+        // Before FreeBSD 15, setgroups() consumed the first array element as
+        // the effective GID. Preserve it and prepare the argument before
+        // pdfork() so the child can call setgroups() directly without
+        // allocating memory.
+        extra_groups->emplace_back(::getegid());
+#endif // __FreeBSD__ < 15
         for (int i = 1 ;; ++i) {
             lua_rawgeti(L, -1, i);
             switch (lua_type(L, -1)) {
