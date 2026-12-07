@@ -2,7 +2,7 @@ local libc_service = require 'libc_service'
 local fs = require 'filesystem'
 
 if _CONTEXT ~= 'main' then
-    print(fs.last_write_time(fs.path.new('/dev/null')).seconds_since_epoch)
+    print(fs.last_write_time(fs.path.new('/dev/null')).seconds_since_unix_epoch)
     print(fs.hardlink_count(fs.path.new('/dev/null')))
     print(fs.file_size(fs.path.new('/dev/null')))
     local status = fs.status(fs.path.new('/dev/null'))
@@ -27,7 +27,7 @@ pcall(function() while true do
         master:send{
             type = 'regular',
             mode = 161,
-            mtime = fs.clock.epoch(),
+            mtime = fs.clock.unix_epoch(),
             nlink = 42,
             size = 111,
         }
