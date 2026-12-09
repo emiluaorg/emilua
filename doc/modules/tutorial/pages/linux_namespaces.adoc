@@ -13,24 +13,294 @@ Emilua - Lua execution engine
 
 endif::[]
 
-Here we show a few recipes on how to deal with Linux namespaces from Emilua.
+In this tutorial, we will build a small container with Emilua. The container
+will have its own hostname, process IDs, IPC resources, network stack, and root
+filesystem. We will then start a Lua actor in the container and ask it to report
+what it sees.
 
-TIP: https://lwn.net/Articles/531114/#series_index[LWN.net has a good overview
-on Linux namespaces].
+Linux namespaces give processes isolated views of global kernel resources.
+Containers combine several namespace types to give a group of processes its own
+view of the system while sharing the host kernel. User namespaces can grant
+administrative rights over the container's namespaces without granting root on
+the host, which is why the choice of privilege model matters.
 
-== The user namespace
+We will use the same parent/child protocol that a real container launcher needs:
+namespace file descriptors and explicit synchronization before the guest starts.
+The result is a teaching container, not a production security boundary. A
+production launcher also needs to address
+cgroups, resource limits, seccomp, LSM policy, and other workload-specific
+controls.
 
-Unless you execute the process as root, Linux will deny the creation of all
-namespaces except for the user namespace. The user namespace is the only
-namespace that an unprivileged process can create. However it's fine to pair the
-user namespace with any combination of the other ones.
+== Before we begin
 
-When a user namespace is created, it starts out without a mapping of user IDs
-and group IDs to the parent user namespace. One can fill the mapping directly as
-shown in the example that follows:
+We need:
+
+* Linux and Emilua.
+* The `ip` command from iproute2 for the networking step.
+* For the optional subordinate-ID example, `newuidmap`, `newgidmap`, and suitable
+  entries in `/etc/subuid` and `/etc/subgid`.
+
+Save the complete examples with a `.lua` suffix and run them as
+`emilua FILE.lua`. The UTS and PID namespace exercises use a launcher running as
+root in the initial user namespace. We will remove that requirement when we add
+a user namespace. Do not run the examples on a host where changing namespaces or
+mounts without first checking the code would be unacceptable.
+
+=== Choose the privilege model
+
+Linux supports both host-privileged and rootless container launchers. These
+models are not interchangeable:
+
+[cols="1,2,2",options="header"]
+|===
+|
+|Host-privileged launcher
+|Rootless launcher
+
+|Who creates the namespaces?
+|A process with the required capabilities in the initial user namespace. Real
+root can create a user namespace and all of the other namespaces used here.
+|An unprivileged process creates a user namespace and combines it with the other
+`newns_*` options. The kernel creates the user namespace first.
+
+|How are IDs mapped?
+|The privileged parent can write mappings directly, including mappings that an
+unprivileged user may not create.
+|The parent can map its own effective UID/GID directly. Subordinate ranges can
+be delegated to the setuid helpers `newuidmap` and `newgidmap`.
+
+|Who configures host networking?
+|The privileged launcher or a privileged network service configures veth pairs,
+addresses, routes, forwarding, and NAT.
+|Root inside the container's user namespace can configure resources owned by
+that namespace, including its new loopback interface. Host-side veth, routing, and
+NAT still require a privileged service or helper. User-mode networking such as
+slirp4netns avoids that host-side configuration when `/dev/net/tun` is accessible.
+
+|When is it appropriate?
+|The host administrator does not permit unprivileged user namespaces, or the
+launcher already runs as a privileged service.
+|The system policy permits unprivileged user namespaces and the user accepts the
+kernel attack surface exposed by them.
+|===
+
+A user namespace does not make the real host root. Conversely, a launcher should
+not silently enable unprivileged user namespaces or replace its security policy
+with a setuid fallback. If namespace creation fails with `EPERM`, check the
+kernel configuration and the distribution's user-namespace and LSM policy. Use
+the host-privileged path when that is the policy selected by the administrator.
+
+TIP: https://lwn.net/Articles/531114/#series_index[Michael Kerrisk's namespaces
+series] provides the background for the order used in this tutorial: the API and
+UTS namespaces, PID namespaces, user namespaces, network namespaces, and finally
+mount namespaces.
+
+== Inspect the current namespaces
+
+Before creating anything, save the following as `inspect.lua`:
 
 [source,lua]
 ----
+local fs = require 'filesystem'
+local system = require 'system'
+
+print('UIDs (real/effective/saved):', system.getresuid())
+print('GIDs (real/effective/saved):', system.getresgid())
+
+local groups = {}
+for _, gid in ipairs(system.getgroups()) do
+    groups[#groups + 1] = tostring(gid)
+end
+print('supplementary groups:', table.concat(groups, ','))
+
+local procselfnspath = fs.path.new('/proc/self/ns')
+for _, name in ipairs{'user', 'uts', 'pid'} do
+    print(name .. ':', fs.read_symlink(procselfnspath / name))
+end
+----
+
+Run it as an ordinary user:
+
+[source,console]
+----
+$ emilua inspect.lua
+UIDs (real/effective/saved): 1000 1000 1000
+GIDs (real/effective/saved): 1000 1000 1000
+supplementary groups: 1000,10
+user: user:[4026531837]
+uts: uts:[4026532454]
+pid: pid:[4026531836]
+----
+
+The IDs, groups, and namespace numbers will differ on your machine. The
+effective GID may or may not also appear in the supplementary group list.
+
+Each `/proc/PID/ns/TYPE` link identifies the namespace of that type used by the
+process. `filesystem.read_symlink()` returns the link target as a
+`filesystem.path`. Opening one of these links gives us a file descriptor that
+refers to the namespace. Besides allowing a process to join the namespace later,
+an open descriptor can keep the namespace alive after its last process exits.
+
+Emilua exposes three operations that we will use:
+
+* `spawn_vm()` creates a child in new namespaces selected by `newns_*` options.
+* `subprocess.init.script` runs before the guest module so it can initialize
+  credentials, mounts, and other process state.
+* `system.spawn()` accepts namespace descriptors through `setns_*` options and
+  runs a helper after joining the selected namespaces.
+
+== Create a UTS namespace
+
+We will start with a UTS namespace because it gives us an immediately visible
+result: the guest can change its hostname without changing the host's hostname.
+
+Save the following as `uts.lua`:
+
+[source,lua]
+----
+local fs = require 'filesystem'
+local inbox = require 'inbox'
+local ip = require 'ip'
+
+local guest_source = {}
+guest_source['guest.lua'] = [[
+    local inbox = require 'inbox'
+    local ip = require 'ip'
+    local system = require 'system'
+
+    local request = inbox:receive()
+    request.dest:send{
+        hostname = ip.host_name(),
+        pid = system.getpid()
+    }
+]]
+
+print('host before:', ip.host_name())
+
+local guest = spawn_vm{
+    module = fs.path.new('/guest.lua'),
+    subprocess = {
+        source_tree_cache = guest_source,
+        newns_uts = true,
+        init = {
+            script = [[
+                C.sethostname('namespace-guest')
+            ]]
+        },
+        stdout = 'share',
+        stderr = 'share'
+    }
+}
+
+guest:send{ dest = inbox }
+local result = inbox:receive()
+print('guest hostname:', result.hostname)
+print('guest PID:', result.pid)
+print('host after:', ip.host_name())
+----
+
+Run this first example with host privileges:
+
+[source,console]
+----
+# emilua uts.lua
+host before: host.example
+guest hostname: namespace-guest
+guest PID: 2410
+host after: host.example
+----
+
+The guest PID and hostnames will differ. Notice that the hostname changes only
+inside the new UTS namespace.
+
+`source_tree_cache` supplies `/guest.lua` to the subprocess without requiring a
+shared filesystem. The `init.script` calls `sethostname()` before Emilua starts
+that module. Errors from the C API abort `init.script` by default, so a failed
+security or initialization operation is not silently ignored.
+
+== Add a PID namespace
+
+Now add one line to the `subprocess` table in `uts.lua`:
+
+[source,lua]
+----
+        newns_uts = true,
+        newns_pid = true,
+----
+
+Run the program again with host privileges:
+
+[source,console]
+----
+# emilua uts.lua
+host before: host.example
+guest hostname: namespace-guest
+guest PID: 2
+host after: host.example
+----
+
+The guest now reports PID 2. Emilua's runtime is PID 1 in the new PID namespace.
+After `init.script` finishes, that runtime forks the process which starts the
+guest module. PID namespaces are nested: an ancestor can see processes in a
+descendant PID namespace, while a process in the descendant cannot see processes
+that exist only in an ancestor namespace. Consequently, the PID visible on the
+host and the PID returned inside the guest need not match.
+
+PID 1 is not just another process. Emilua's built-in PID 1:
+
+* forwards selected signals to its child;
+* reaps orphaned and zombie processes;
+* exits with the child's exit status; and
+* causes the kernel to terminate the rest of the namespace if PID 1 dies.
+
+Sending `SIGKILL` to PID 1 from an ancestor PID namespace therefore tears down
+the whole PID namespace, including descendant PID namespaces. Emilua also sends
+`SIGKILL` to namespace-based subprocess actors when the actor that spawned them
+exits. Use the returned channel's process-control methods when finer control is
+needed.
+
+[TIP]
+.The controlling terminal
+====
+If `init.script` sets up a pty, Emilua's PID 1 can be the session leader. The
+actor running as PID 2 then cannot accidentally acquire a controlling terminal
+merely by opening a tty that is not currently controlling another session. See
+`init.script(3em)` for the session and controlling-terminal rules.
+====
+
+A new PID namespace does not automatically update an existing `/proc` mount. We
+will mount a fresh procfs only after creating a mount namespace, so process
+tools inside the container see the container's PID view without changing the
+host's `/proc`.
+
+== Create a user namespace without host root
+
+We will now repeat the UTS exercise without host root. Save the following as
+`rootless.lua` and run it as an ordinary user. The extra parent/child setup is
+required by the new user namespace; we will decode it after observing the result.
+
+[source,lua]
+----
+local fs = require 'filesystem'
+local pipe = require 'pipe'
+local inbox = require 'inbox'
+local ip = require 'ip'
+local system = require 'system'
+local unix = require 'unix'
+
+local guest_source = {}
+guest_source['guest.lua'] = [[
+    local inbox = require 'inbox'
+    local ip = require 'ip'
+    local system = require 'system'
+
+    local request = inbox:receive()
+    request.dest:send{
+        hostname = ip.host_name(),
+        uid = ({system.getresuid()})[2]
+    }
+]]
+
 local init_script = [[
     local uidmap = C.open('/proc/self/uid_map', C.O_WRONLY)
     send_with_fd(arg, '.', uidmap)
@@ -38,17 +308,24 @@ local init_script = [[
     local gidmap = C.open('/proc/self/gid_map', C.O_WRONLY)
     send_with_fd(arg, '.', gidmap)
 
-    -- sync point
+    -- Wait until both one-time mappings have been written.
     C.read(arg, 1)
+
+    C.sethostname('rootless-guest')
 ]]
 
 local shost, sguest = unix.seqpacket.socket.pair()
 sguest = sguest:release()
 
-spawn_vm{
+local guest = spawn_vm{
+    module = fs.path.new('/guest.lua'),
     subprocess = {
+        source_tree_cache = guest_source,
         newns_user = true,
-        init = { script = init_script, arg = sguest }
+        newns_uts = true,
+        init = { script = init_script, arg = sguest },
+        stdout = 'share',
+        stderr = 'share'
     }
 }
 sguest:close()
@@ -57,73 +334,275 @@ local ignored_buf = byte_span.new(1)
 local uidmap = ({system.getresuid()})[2]
 uidmap = byte_span.append('0 ', tostring(uidmap), ' 1\n')
 local uidmapfd = ({shost:receive_with_fds(ignored_buf, 1)})[2][1]
-file.stream.new(uidmapfd):write_some(uidmap)
+local uidmap_stream = pipe.write_stream.new(uidmapfd)
+uidmap_stream:write_some(uidmap)
+uidmap_stream:close()
 
 local gidmap = ({system.getresgid()})[2]
 gidmap = byte_span.append('0 ', tostring(gidmap), ' 1\n')
 local gidmapfd = ({shost:receive_with_fds(ignored_buf, 1)})[2][1]
-file.stream.new(gidmapfd):write_some(gidmap)
+local gidmap_stream = pipe.write_stream.new(gidmapfd)
+gidmap_stream:write_some(gidmap)
+gidmap_stream:close()
 
--- sync point #1
+-- Release init.script only after both mappings are complete.
 shost:send(ignored_buf)
-
 shost:close()
+
+guest:send{ dest = inbox }
+local result = inbox:receive()
+print('guest hostname:', result.hostname)
+print('guest UID:', result.uid)
+print('host UID remains:', ({system.getresuid()})[2])
 ----
 
-An `AF_UNIX`+`SOCK_SEQPACKET` socket is used to coordinate the parent and the
-child processes. This type of socket allows duplex communication between two
-parties with builtin framing for messages, disconnection detection (process
-reference counting if you will), and it also allows sending file descriptors
-back-and-forth.
+Run this program as an ordinary user:
 
-We also close `sguest` from the host side as soon as we're done with it. This
-will ensure any operation on `shost` will fail if the child process aborts for
-any reason (i.e. no deadlocks happen here).
-
-[TIP]
-====
-Even if it's a sandbox, and root inside the sandbox doesn't mean root outside
-it, maybe you still want to drop all root privileges at the end of the
-`subprocess.init.script`:
-
-[source,lua]
+[source,console]
 ----
-C.cap_set_proc('=')
+$ emilua rootless.lua
+guest hostname: rootless-guest
+guest UID: 0
+host UID remains: 1000
 ----
 
-It won't be particularly useful for most people, but that technique is still
-useful to -- for instance -- create alternative LXC/FlatPak front-ends to run a
-few programs (if the program can't update its own binary files, new
-possibilities for sandboxing practice open up).
-====
+The host UID will be your own UID. Notice the result: the guest has UID 0 while
+the host UID remains unprivileged. A user namespace permits different user and
+group IDs inside and outside the namespace. Its capabilities apply inside the
+new namespace, not in the parent namespace.
 
-Alternatively, one can fill the mapping indirectly. Below we show how to do it
-using the suid-helper `newuidmap`:
+A new user namespace starts with no mappings between its IDs and the parent's
+IDs. Before the guest module starts, this program maps the caller's effective
+UID and GID to ID 0 in the guest. For the host UID 1000 shown above, the program
+writes this UID record:
+
+[source,text]
+----
+0 1000 1
+----
+
+Read it from left to right as:
+
+. `0`: the ID inside the new user namespace;
+. `1000`: the corresponding ID in the parent namespace—the host in this
+  exercise; and
+. `1`: the number of consecutive IDs to map.
+
+The GID record has the same meaning and field order. The calls to
+`system.getresuid()` and `system.getresgid()` select your effective IDs, so the
+second field changes to match them. The guest sees itself as UID/GID 0, while
+the kernel still associates its actions with your unprivileged IDs on the host.
+
+When `newns_user` is combined with `newns_uts`, Linux creates the user namespace
+first. The child therefore has the capabilities needed to change the hostname in
+the new UTS namespace.
+
+=== Why “parent” has more than one meaning
+
+The protocol becomes easier to follow once we separate the two peers exchanging
+messages from the operating-system process tree. The host actor and namespace
+subprocess are the protocol's parent and child, but Emilua's supervisor is the
+subprocess's actual operating-system parent. The host actor asks that supervisor
+to create the subprocess:
+
+[source,text]
+----
+Emilua main process — parent user namespace
+├─ host actor
+│  └─ owns shost and writes the UID/GID maps
+└─ Emilua supervisor process — same parent user namespace
+   └─ namespace subprocess — new user and UTS namespaces
+      └─ owns sguest; runs init.script and then the guest module
+----
+
+The supervisor is the operating-system parent of the namespace subprocess. It
+does not take part in the mapping exchange after creating that process. The host
+actor and the namespace subprocess are the two protocol peers.
+
+This exercise does not set `newns_pid`. Consequently, the namespace subprocess is
+not PID 1. It runs `init.script` and the guest module successively in the same
+process. The extra PID 1 and PID 2 processes from the earlier PID exercise appear
+only when a new PID namespace is requested; we will return to that distinction
+below.
+
+=== Why this launcher uses the host side
+
+The output shows why user namespaces are useful, but also why mappings cannot be
+a free-for-all. If an unprivileged user could map arbitrary host IDs into a
+container, that user could claim someone else's identity. The kernel prevents
+this with fixed rules; our protocol has to work within them, not negotiate them.
+For `uid_map`, and analogously for `gid_map`:
+
+* the writer must be in the target user namespace or its immediate parent;
+* the writer needs `CAP_SETUID` in the target namespace (`CAP_SETGID` for
+  `gid_map`); and
+* a writer without `CAP_SETUID` in the parent namespace can use the restricted
+  unprivileged path: one line mapping only the writer's effective ID, with an
+  effective ID matching the namespace creator's ID. The corresponding restricted
+  GID write first requires `setgroups` to be `deny`.
+
+Our example deliberately stays within the restricted unprivileged case. The host
+actor resides in the parent user namespace, its effective UID matches the new
+namespace's owner UID, and it maps only its own effective UID. That owner UID
+gives a process in the parent namespace the necessary capabilities in the child
+user namespace. No host-wide `CAP_SETUID` or `CAP_SETGID` is needed for this
+one-ID mapping.
+
+The child could perform a restricted self-map under the same rules, but its
+capabilities in the new user namespace still would not authorize arbitrary host
+IDs. We choose the host-side design instead: the launcher retains control over
+mapping policy, and no guest module code runs until setup is complete. A larger
+or otherwise arbitrary mapping is a different design decision, requiring
+capabilities in the parent user namespace or the delegated helpers presented
+next.
+
+The same fixed rules explain the child's `setgroups` write. The kernel accepts
+the restricted unprivileged GID map only after `setgroups` has been disabled, so
+the child writes `deny` to `/proc/self/setgroups` before the parent writes
+`gid_map`.
+
+=== Why a numeric PID is not enough
+
+Recording the child PID and writing `/proc/CHILD_PID/uid_map` looks much simpler
+than passing descriptors. However, a PID is only a temporary name. The child
+could exit before the write, and the kernel could later give that number to an
+unrelated process. Since user-namespace setup already requires synchronization,
+we should not add another lifecycle assumption to it.
+
+Our design therefore combines two safeguards that address different parts of the
+problem:
+
+. The child waits at a barrier, so the intended process cannot exit while the
+  host actor is still expected to install the maps.
+. The child opens `/proc/self/uid_map` and `/proc/self/gid_map` itself. The host
+  actor receives those exact open files through `SCM_RIGHTS`; it never looks up a
+  numeric PID. PID reuse cannot redirect the write to another process.
+
+If the child fails, its socket endpoint closes. Because the host actor closed its
+own copy of `sguest` immediately after `spawn_vm()`, only the child owned that
+endpoint. The host's next operation on `shost` then fails instead of waiting
+forever for a message that can never arrive. Descriptor passing targets the right
+object, while peer-close detection turns a setup failure into an observable
+error.
+
+Each map can be installed only once. The parent uses one `write_some()` call for
+each map and closes the received file afterward. Do not replace this with
+`stream.write_all()`: a mapping file is not a resumable byte stream, and a second
+write is not a valid continuation of the first one.
+
+`pipe.write_stream` describes the Emilua interface used here; it does not turn
+the descriptor into a pipe. Its `write_some()` operation ultimately uses the same
+`write(2)` syscall as the file-stream interface, and it works without Emilua's
+optional file-I/O backend.
+
+=== Follow the exchange step by step
+
+The two sides can run concurrently. The arrows below show the ordering imposed
+by the socket, not a claim that one side is always running while the other is
+suspended. Each `'.'` message carrying a descriptor also has a one-byte payload
+so that descriptor receipt can be handled uniformly.
+
+[source,text]
+----
+Host actor — shost                     Child init.script — sguest
+     |                                         |
+     | create socket pair and request spawn    |
+     | close sguest                            |
+     |                                         | open uid_map
+     | <--------- '.' + uid_map descriptor ----|
+     | write and close UID map                 | write setgroups = deny
+     |                                         | open gid_map
+     | <--------- '.' + gid_map descriptor ----|
+     | write and close GID map                 | wait in C.read(arg, 1)
+     |---------------- release byte ---------->|
+     | close shost                             | mapping barrier completes
+     |                                         | sethostname()
+     |                                         | finish init.script
+     |                                         | start cached guest module
+     |------------ actor channel message ----->|
+     | <----------- hostname and guest UID ----|
+----
+
+Each socket property now has a recognizable job in the design:
+
+* `SOCK_SEQPACKET` preserves message boundaries, so each descriptor arrives with
+  its intended one-byte message rather than being merged into a byte stream.
+* `AF_UNIX` permits `SCM_RIGHTS` descriptor passing between the two local
+  processes.
+* Duplex communication lets the child export its map files and the parent release
+  the barrier over the same connection.
+* Explicit barriers make “maps installed” happen before “guest module starts.”
+* Closing each side's unused endpoint makes disconnection visible instead of
+  leaving a hidden reference that could keep the connection alive.
+
+The actor channel used for the final hostname/UID report is separate from
+`shost`/`sguest`. Keeping initialization on its own short-lived connection means
+that its barriers and failure handling cannot be confused with ordinary guest
+communication.
+
+=== Where PID 1 enters the complete container
+
+The complete example later adds `newns_pid = true`. The mapping protocol stays
+the same, but Emilua now has another responsibility: PID 1 must handle signals and
+process lifetime, while the guest module should be free to run as ordinary guest
+code. Emilua separates those roles by forking after `init.script` finishes:
+
+[source,text]
+----
+Before init.script finishes         After init.script finishes
+
+Emilua supervisor                   Emilua supervisor
+└─ Emilua runtime — PID 1           └─ Emilua runtime — PID 1
+   [runs init.script]                  [forwards signals and reaps]
+                                      └─ Emilua runtime — PID 2
+                                         [runs the guest module]
+----
+
+The same PID 1 process runs `init.script` before this fork. Afterward, PID 1
+stays in its runtime role and PID 2 runs the guest module. The host actor remains
+outside the container and continues to be the initialization peer; it is neither
+PID 1 nor PID 2.
+
+The complete example also starts a short-lived `ip` helper, and the optional
+mapping variant starts `newuidmap` and `newgidmap`. These helpers perform their
+specific setup operations and exit. They do not replace the supervisor, the
+container's PID 1, or the guest process.
+
+=== Delegate subordinate-ID mappings
+
+The direct mapping above is enough for this tutorial. A container that needs a
+range of subordinate IDs can instead use `newuidmap` and `newgidmap`. These
+setuid helpers check the caller's delegated ranges in `/etc/subuid` and
+`/etc/subgid`; they do not grant arbitrary host IDs.
+
+To try this variant, use the same outer program as `rootless.lua`, but replace
+its `init_script` with:
 
 [source,lua]
 ----
 local init_script = [[
-    local pidfd = C.open('/proc/self', C.O_RDONLY)
-    send_with_fd(arg, '.', pidfd)
+    -- A descriptor for /proc/self, not a pidfd. The helpers use openat()
+    -- on this directory and avoid a PID-reuse race.
+    local procfd = C.open('/proc/self', C.O_RDONLY)
+    send_with_fd(arg, '.', procfd)
 
-    -- sync point
+    -- Wait until both helpers have completed successfully.
     C.read(arg, 1)
+
+    C.sethostname('rootless-guest')
 ]]
+----
 
-local shost, sguest = unix.seqpacket.socket.pair()
-sguest = sguest:release()
+Replace the parent-side UID/GID mapping writes with the following code. This
+example assumes that both `/etc/subuid` and `/etc/subgid` delegate the range
+starting at 100000 with length 1001 to the invoking user. Adjust the range to
+match the administrator's allocation.
 
-spawn_vm{
-    subprocess = {
-        newns_user = true,
-        init = { script = init_script, arg = sguest }
-    }
-}
-sguest:close()
-local ignored_buf = byte_span.new(1)
-local pidfd = ({shost:receive_with_fds(ignored_buf, 1)})[2][1]
+[source,lua]
+----
+local procfd = ({shost:receive_with_fds(ignored_buf, 1)})[2][1]
 
-system.spawn{
+local uid_helper = system.spawn{
     program = 'newuidmap',
     stdout = 'share',
     stderr = 'share',
@@ -132,11 +611,13 @@ system.spawn{
         'fd:3', '0', '100000', '1001'
     },
     extra_fds = {
-        [3] = pidfd
+        [3] = procfd
     }
-}:wait()
+}
+uid_helper:wait()
+assert(uid_helper.exit_code == 0, 'newuidmap failed')
 
-system.spawn{
+local gid_helper = system.spawn{
     program = 'newgidmap',
     stdout = 'share',
     stderr = 'share',
@@ -145,214 +626,192 @@ system.spawn{
         'fd:3', '0', '100000', '1001'
     },
     extra_fds = {
-        [3] = pidfd
+        [3] = procfd
     }
-}:wait()
+}
+gid_helper:wait()
+assert(gid_helper.exit_code == 0, 'newgidmap failed')
+procfd:close()
 
--- sync point #1
+-- Release init.script only after both helpers succeed.
 shost:send(ignored_buf)
-
 shost:close()
 ----
 
-NOTE: You need to configure `/etc/subuid` to have `newuidmap` working.
+The `fd:3` argument is important. Passing an open `/proc/PID` directory as file
+descriptor 3 avoids looking up a numeric PID after the child has exited and its
+PID has been reused. Keep the synchronization and the helper exit-status checks:
+the guest must not continue with missing or partially configured mappings.
 
-== The network namespace
+A host-privileged launcher does not need these setuid helpers. It can write an
+authorized mapping directly using the descriptor-passing protocol from the
+previous section.
 
-Let's start by isolating the network resources as that's the easiest one:
+== Add a network namespace
+
+Add `newns_net = true` to a container's `subprocess` table to give it a separate
+set of interfaces, addresses, routes, ports, and firewall state. A new network
+namespace contains only a loopback interface, and that interface starts down.
+This is a useful result by itself: the guest cannot create new connections to
+the host or the wider network.
+
+We will extend `rootless.lua` to bring up loopback. First, add `newns_net = true`
+next to `newns_user = true`. The `ip` command must run inside the new network
+namespace. Looking up `/proc/CHILD_PID/ns/net` after spawning the child would
+reintroduce PID-lifetime races. Instead, the child will open and send its own
+namespace descriptors.
+
+In `init_script`, insert the following after the UID/GID mapping barrier and
+before `C.sethostname()`:
 
 [source,lua]
 ----
-spawn_vm{ subprocess = {
-    newns_user = true,
-    newns_net = true
-} }
-----
-
-The process will be created within a new network namespace where no interfaces
-besides the loopback device exist. And even the loopback device will be down! If
-you want to configure the loopback device so the process can at least bind
-sockets to it you can use the program `ip`. However the program `ip` needs to
-run within the new namespace. To spawn the program `ip` within the namespace of
-the new actor you need to acquire the file descriptors to its namespaces. There
-are two ways to do that. You can either use race-prone PID primitives (easy), or
-you can use a handshake protocol to ensure that there are no races related to
-PID dances. Below we show the race-free method.
-
-[source,lua]
-----
-local init_script = [[
     local userns = C.open('/proc/self/ns/user', C.O_RDONLY)
     send_with_fd(arg, '.', userns)
     local netns = C.open('/proc/self/ns/net', C.O_RDONLY)
     send_with_fd(arg, '.', netns)
 
-    -- sync point
+    -- Wait until loopback has been configured.
     C.read(arg, 1)
-]]
+----
 
-local shost, sguest = unix.seqpacket.socket.pair()
-sguest = sguest:release()
+On the parent side, replace `-- Release init.script only after both mappings are
+complete.` and the following `shost:send()`/`shost:close()` calls with:
 
-spawn_vm{
-    subprocess = {
-        newns_user = true,
-        newns_net = true,
-        init = { script = init_script, arg = sguest }
-    }
-}
-sguest:close()
-local ignored_buf = byte_span.new(1)
+[source,lua]
+----
+-- Let init.script continue after the one-time UID/GID writes.
+shost:send(ignored_buf)
+
 local userns = ({shost:receive_with_fds(ignored_buf, 1)})[2][1]
 local netns = ({shost:receive_with_fds(ignored_buf, 1)})[2][1]
-system.spawn{
+
+local ip_link = system.spawn{
     program = 'ip',
     arguments = {'ip', 'link', 'set', 'dev', 'lo', 'up'},
-    nsenter_user = userns,
-    nsenter_net = netns
-}:wait()
-shost:close()
-----
-
-== The PID namespace
-
-When a new PID namespace is created, the process inside the new namespace ceases
-to see processes from the parent namespace. Your process still can see new
-processes created in the child's namespace, so invisibility only happens in one
-direction. PID namespaces are hierarchically nested in parent-child
-relationships.
-
-The first process in a PID namespace is PID1 within that namespace. PID1 has a
-few special responsibilities. After `subprocess.init.script` exits, the Emilua
-runtime will fork if it’s running as PID1. This new child will assume the role
-of starting your module (the Lua VM).
-
-[TIP]
-.The controlling terminal
-====
-If you want to set up a pty in `init.script`, the PID1 will be the session
-leader. That way, the actor running in PID2 wouldn't accidentally acquire a new
-ctty if it happens to `open()` a tty that isn't currently controlling any
-session.
-====
-
-If the PID1 dies, all processes from that namespace (including further
-descendant PID namespaces) will be killed. This behavior allows you to fully
-dispose of a container when no longer needed by sending `SIGKILL` to PID1. No
-process will escape.
-
-Communication topology may be arbitrarily defined as per the actor model, but
-the processes always assume a topology of a tree (supervision trees), and no PID
-namespace ever “re-parents”.
-
-The Emilua runtime automatically sends `SIGKILL` to every process spawned using
-the Linux namespaces API when the actor that spawned them exits. If you want
-fine control over these processes, you can use a few extra methods that are
-available to the channel object that represents them.
-
-== The mount namespace
-
-Let's build up on our previous knowledge and build a sandbox with an empty `"/"`
-(that's right!).
-
-[source,lua]
-----
-local init_script = [[
-    ...
-
-    -- unshare propagation events
-    C.mount(nil, '/', nil, C.MS_PRIVATE)
-
-    C.umask(0)
-    C.mount(nil, '/mnt', 'tmpfs', 0)
-    C.mkdir('/mnt/proc', mode(7, 5, 5))
-    C.mount(nil, '/mnt/proc', 'proc', 0)
-    C.mkdir('/mnt/tmp', mode(7, 7, 7))
-
-    -- pivot root
-    C.mkdir('/mnt/mnt', mode(7, 5, 5))
-    C.chdir('/mnt')
-    C.pivot_root('.', '/mnt/mnt')
-    C.chroot('.')
-    C.umount2('/mnt', C.MNT_DETACH)
-
-    -- sync point
-    C.read(arg, 1)
-]]
-
-spawn_vm{
-    subprocess = {
-        ...,
-        newns_mount = true,
-
-        -- let's go ahead and create a new
-        -- PID namespace as well
-        newns_pid = true
-    }
+    stdout = 'share',
+    stderr = 'share',
+    setns_user = userns,
+    setns_net = netns
 }
-----
+ip_link:wait()
+assert(ip_link.exit_code == 0, 'failed to bring up loopback')
+userns:close()
+netns:close()
 
-We could certainly create a better initial `"/"`. We could certainly do away
-with a few of the lines by cleverly reordering them. However the example is
-still nice to just illustrate a few of the syscalls exposed to the Lua
-script. There's nothing particularly hard about mount namespaces. We just call a
-few syscalls, and no fd-dance between host and guest is really necessary.
-
-One technique that we should mention is how `module` in `spawn_vm(module)` is
-interpreted when you use Linux namespaces. This argument no longer means an
-actual module when namespaces are involved. It'll just be passed along to the
-new process. The following snippet shows you how to actually get the new actor
-in the container by finding a proper module to start.
-
-[source,lua]
-----
-local guest_code = [[
-    local inbox = require 'inbox'
-    local ip = require 'ip'
-
-    local ch = inbox:receive().dest
-    ch:send(ip.host_name())
-]]
-
-local init_script = [[
-    ...
-
-    local modulefd = C.open(
-        '/app.lua',
-        bit.bor(C.O_WRONLY, C.O_CREAT),
-        mode(6, 0, 0))
-    send_with_fd(arg, '.', modulefd)
-]]
-
-local my_channel = spawn_vm{ module = '/app.lua', ... }
-
-...
-
-local module = ({shost:receive_with_fds(ignored_buf, 1)})[2][1]
-module = file.stream.new(module)
-stream.write_all(module, guest_code)
+-- Release the network barrier.
+shost:send(ignored_buf)
 shost:close()
-
-my_channel:send{ dest = inbox }
-print(inbox:receive())
 ----
 
-== Full example
+Run `rootless.lua` again. The output should be unchanged, but this time loopback
+is up when the guest starts. To make that visible, run `ip address show dev lo`
+with the same two `setns_*` descriptors before closing them; the interface should
+be `UP`.
+
+Use `setns_user` and `setns_net`, not the old `nsenter_*` option names. Emilua
+enters the user namespace before the other namespaces. That ordering gives the
+helper the capabilities needed for the network namespace owned by the guest's
+user namespace. After `ip` exits, the parent closes its descriptor copies and
+releases the child.
+
+Loopback setup is deliberately the end of the hands-on networking exercise.
+External connectivity is a separate policy choice:
+
+* In the host-privileged model, the launcher or its network service configures
+  veth pairs, addresses, routes, forwarding, and NAT with capabilities in the
+  initial user namespace.
+* In the rootless model, host-side veth and NAT setup still belongs to a
+  privileged service or narrowly scoped helper. `newuidmap` and `newgidmap`
+  configure ID maps; they do not make host network configuration unprivileged.
+* User-mode networking is another design. A helper such as slirp4netns avoids
+  host-side veth and NAT configuration, but it needs permission to open
+  `/dev/net/tun`. https://gitlab.com/emilua/packxd[packxd] passes the network
+  namespace as `/dev/fd/3`, uses `--ready-fd` to wait until configuration is
+  complete, and uses `pdeathsig` to tie the helper's lifetime to its launcher. If
+  a rootless helper joins the network namespace itself, enter the owned user
+  namespace first as we did with `setns_user`. Do not release the guest until the
+  helper reports readiness.
+
+== Build the root filesystem in a mount namespace
+
+A new mount namespace begins with a copy of the caller's mount table. Copying
+the table does not necessarily stop mount events from propagating through shared
+mounts. Before constructing the container's root, we recursively make the
+existing mount tree private:
 
 [source,lua]
 ----
-local stream = require 'stream'
+C.mount(nil, '/', nil, bit.bor(C.MS_PRIVATE, C.MS_REC))
+----
+
+`MS_PRIVATE` prevents propagation to and from peer mounts. `MS_REC` applies that
+change to the whole existing tree, including submounts. Omitting `MS_REC` would
+only change `/` itself.
+
+We can now give the guest a fresh root filesystem. The complete example performs
+this sequence in `init.script`:
+
+. Mount a tmpfs on `/mnt` with `nosuid` and `nodev` behavior.
+. Create `/mnt/proc` and mount a new procfs there with `nosuid`, `nodev`, and
+  `noexec` behavior. Because this procfs is mounted after the PID namespace is
+  created, it shows the PID namespace's view.
+. Create a writable `/mnt/tmp` with the sticky bit, as on a normal `/tmp`.
+. Create the directory that will hold the old root.
+. Change to `/mnt`, call `pivot_root()`, then `chroot()` to the new root.
+. Detach the old root mount.
+
+The UID/GID barrier from the user-namespace step must complete before the tmpfs
+and directories are created. Otherwise creation can fail with `EOVERFLOW`
+because the new filesystem has no mapped owner. This is why the full program has
+more than one synchronization point.
+
+We use `C.umask(0)` while constructing known directory modes, then restore
+`022` before the guest module starts. Otherwise every later guest creation would
+inherit the unusually permissive construction umask.
+
+=== Supply the guest module through the source cache
+
+Use `subprocess.source_tree_cache` to make the guest source available before the
+new process starts. The cache maps `/app.lua` directly to `guest_code`, so the
+guest does not need a writable source file in its new root and the parent does
+not need to receive, write, and close a module descriptor.
+
+Set `module` to `fs.path.new('/app.lua')` and put `guest_code` in the
+cache under `app.lua`. Emilua resolves the entry point from this cache after the
+root filesystem changes. The remaining final barrier only needs to wait for
+loopback configuration.
+
+== Run the complete container
+
+The following program combines all of the steps. It uses the direct one-ID
+mapping, so it runs without host root on systems that permit unprivileged user
+namespaces. The same program also works for a host-privileged launcher; in that
+model, the parent may install other authorized mappings directly instead of
+using `newuidmap` or `newgidmap`.
+
+Save it as `container.lua`:
+
+[source,lua]
+----
+local fs = require 'filesystem'
 local system = require 'system'
 local inbox = require 'inbox'
-local file = require 'file'
+local pipe = require 'pipe'
 local unix = require 'unix'
+local ip = require 'ip'
 
 local guest_code = [[
     local inbox = require 'inbox'
     local ip = require 'ip'
+    local system = require 'system'
 
     local ch = inbox:receive().dest
-    ch:send(ip.host_name())
+    ch:send{
+        hostname = ip.host_name(),
+        pid = system.getpid(),
+        uid = ({system.getresuid()})[2]
+    }
 ]]
 
 local init_script = [[
@@ -362,8 +821,8 @@ local init_script = [[
     local gidmap = C.open('/proc/self/gid_map', C.O_WRONLY)
     send_with_fd(arg, '.', gidmap)
 
-    -- sync point #1 as tmpfs will fail on mkdir()
-    -- with EOVERFLOW if no UID/GID mapping exists
+    -- Sync point #1. A tmpfs mkdir() can fail with EOVERFLOW while
+    -- no UID/GID mapping exists:
     -- https://bugzilla.kernel.org/show_bug.cgi?id=183461
     C.read(arg, 1)
 
@@ -372,40 +831,35 @@ local init_script = [[
     local netns = C.open('/proc/self/ns/net', C.O_RDONLY)
     send_with_fd(arg, '.', netns)
 
-    -- unshare propagation events
-    C.mount(nil, '/', nil, C.MS_PRIVATE)
+    -- Prevent mount events from propagating to or from peer mounts.
+    C.mount(nil, '/', nil, bit.bor(C.MS_PRIVATE, C.MS_REC))
 
     C.umask(0)
-    C.mount(nil, '/mnt', 'tmpfs', 0)
+    C.mount(
+        nil, '/mnt', 'tmpfs', bit.bor(C.MS_NOSUID, C.MS_NODEV))
     C.mkdir('/mnt/proc', mode(7, 5, 5))
-    C.mount(nil, '/mnt/proc', 'proc', 0)
-    C.mkdir('/mnt/tmp', mode(7, 7, 7))
+    C.mount(
+        nil, '/mnt/proc', 'proc',
+        bit.bor(C.MS_NOSUID, C.MS_NODEV, C.MS_NOEXEC))
+    C.mkdir('/mnt/tmp', bit.bor(mode(7, 7, 7), C.S_ISVTX))
 
-    -- pivot root
+    -- Pivot to the new root and detach the old one.
     C.mkdir('/mnt/mnt', mode(7, 5, 5))
     C.chdir('/mnt')
     C.pivot_root('.', '/mnt/mnt')
     C.chroot('.')
     C.umount2('/mnt', C.MNT_DETACH)
 
-    local modulefd = C.open(
-        '/app.lua',
-        bit.bor(C.O_WRONLY, C.O_CREAT),
-        mode(6, 0, 0))
-    send_with_fd(arg, '.', modulefd)
-
-    -- sync point #2 as we must await for
-    --
-    -- * loopback net device
-    -- * `/app.lua`
-    --
-    -- before we run the guest
+    -- Sync point #2. Wait for loopback setup before starting the guest module.
     C.read(arg, 1)
 
     C.sethostname('mycoolhostname')
     C.setdomainname('mycooldomainname')
+    C.umask(mode(0, 2, 2))
 
-    -- drop all root privileges
+    -- Do not gain new privileges through a later exec, and clear the
+    -- process capability sets before starting the guest module.
+    set_no_new_privs()
     C.cap_set_proc('=')
 ]]
 
@@ -413,15 +867,18 @@ local shost, sguest = unix.seqpacket.socket.pair()
 sguest = sguest:release()
 
 local my_channel = spawn_vm{
-    module = '/app.lua',
+    module = fs.path.new('/app.lua'),
     subprocess = {
+        source_tree_cache = { ['app.lua'] = guest_code },
         newns_user = true,
         newns_net = true,
         newns_mount = true,
         newns_pid = true,
         newns_uts = true,
         newns_ipc = true,
-        init = { script = init_script, arg = sguest }
+        init = { script = init_script, arg = sguest },
+        stdout = 'share',
+        stderr = 'share'
     }
 }
 sguest:close()
@@ -431,32 +888,87 @@ local ignored_buf = byte_span.new(1)
 local uidmap = ({system.getresuid()})[2]
 uidmap = byte_span.append('0 ', tostring(uidmap), ' 1\n')
 local uidmapfd = ({shost:receive_with_fds(ignored_buf, 1)})[2][1]
-file.stream.new(uidmapfd):write_some(uidmap)
+local uidmap_stream = pipe.write_stream.new(uidmapfd)
+uidmap_stream:write_some(uidmap)
+uidmap_stream:close()
 
 local gidmap = ({system.getresgid()})[2]
 gidmap = byte_span.append('0 ', tostring(gidmap), ' 1\n')
 local gidmapfd = ({shost:receive_with_fds(ignored_buf, 1)})[2][1]
-file.stream.new(gidmapfd):write_some(gidmap)
+local gidmap_stream = pipe.write_stream.new(gidmapfd)
+gidmap_stream:write_some(gidmap)
+gidmap_stream:close()
 
--- sync point #1
+-- Release sync point #1 only after both one-time writes succeed.
 shost:send(ignored_buf)
 
 local userns = ({shost:receive_with_fds(ignored_buf, 1)})[2][1]
 local netns = ({shost:receive_with_fds(ignored_buf, 1)})[2][1]
-system.spawn{
+local ip_link = system.spawn{
     program = 'ip',
     arguments = {'ip', 'link', 'set', 'dev', 'lo', 'up'},
-    nsenter_user = userns,
-    nsenter_net = netns
-}:wait()
+    stdout = 'share',
+    stderr = 'share',
+    setns_user = userns,
+    setns_net = netns
+}
+ip_link:wait()
+assert(ip_link.exit_code == 0, 'failed to bring up loopback')
+userns:close()
+netns:close()
 
-local module = ({shost:receive_with_fds(ignored_buf, 1)})[2][1]
-module = file.stream.new(module)
-stream.write_all(module, guest_code)
-
--- sync point #2
+-- Release sync point #2 now that loopback is ready.
+shost:send(ignored_buf)
 shost:close()
 
+print('host before:', ip.host_name())
 my_channel:send{ dest = inbox }
-print(inbox:receive())
+local result = inbox:receive()
+print('guest hostname:', result.hostname)
+print('guest PID:', result.pid)
+print('guest UID:', result.uid)
+print('host after:', ip.host_name())
 ----
+
+Run it as an ordinary user:
+
+[source,console]
+----
+$ emilua container.lua
+host before: host.example
+guest hostname: mycoolhostname
+guest PID: 2
+guest UID: 0
+host after: host.example
+----
+
+The hostnames and host UID will match your machine; the guest values should
+match the output above. The guest has an isolated UTS, PID, IPC, network, mount,
+and user namespace, a fresh procfs and tmpfs root, loopback networking, and empty
+permitted, effective, and inheritable capability sets when its module starts.
+
+`C.cap_set_proc('=')` clears those three capability sets; it does not clear the
+capability bounding set. This is not, by itself, a complete sandbox or a
+replacement for dropping other process rights. The `set_no_new_privs()` call
+prevents a later exec from acquiring new privileges; production code should apply
+the remaining restrictions appropriate to its workload.
+
+== Where to go next
+
+Repeat the complete example and change one observation at a time: remove
+`newns_pid` and notice the PID, remove the UTS initialization and notice the
+hostname, or omit the loopback helper and inspect the interface. Revert each
+change before trying the next one.
+
+For the underlying rules and more general namespace experiments, continue with:
+
+* https://lwn.net/Articles/531381/[The namespaces API]
+* https://lwn.net/Articles/531419/[PID namespaces] and
+  https://lwn.net/Articles/532748/[more on PID namespaces]
+* https://lwn.net/Articles/532593/[User namespaces] and
+  https://lwn.net/Articles/540087/[more on user namespaces]
+* https://lwn.net/Articles/580893/[Network namespaces]
+* https://lwn.net/Articles/689856/[Mount namespaces and shared subtrees] and
+  https://lwn.net/Articles/690679/[mount propagation and unbindable mounts]
+* https://man7.org/linux/man-pages/man7/user_namespaces.7.html[`user_namespaces(7)`]
+  and the other Linux namespace manual pages
