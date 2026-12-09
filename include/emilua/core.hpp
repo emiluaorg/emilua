@@ -333,9 +333,11 @@ public:
     }
 };
 
+class
 #if EMILUA_CONFIG_ENABLE_PLUGINS
-class BOOST_SYMBOL_VISIBLE native_module;
+    BOOST_SYMBOL_VISIBLE
 #endif // EMILUA_CONFIG_ENABLE_PLUGINS
+    native_module;
 
 class vm_context;
 

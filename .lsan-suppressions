@@ -1,0 +1,2 @@
+# The clone stack allocated by emilua::main lives until process exit.
+leak:boost::context::basic_fixedsize_stack

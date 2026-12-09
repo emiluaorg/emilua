@@ -1,7 +1,128 @@
+stages:
+  - build
+  - test
+  - docs
+
+.linux:
+  image: archlinux:base-devel
+  interruptible: true
+  before_script:
+    - >-
+      pacman -Syu --noconfirm --needed
+      asio boost cereal cmake curl fmt gawk gperf libcap liburing luajit meson
+      ncurses openssl re2c serd sord
+    - pacman -Scc --noconfirm
+
+build-options:
+  extends: .linux
+  stage: build
+  parallel:
+    matrix:
+      # Exhaustively combine the options that affect core execution behavior.
+      - IO_URING: ['false', 'true']
+        PLUGINS: ['false', 'true']
+        THREADS: ['0', '1', '2']
+      # Keep independent features out of the Cartesian product.
+      - VARIANT: ['file-io', 'standalone-asio', 'wolfssl', 'no-color', 'static']
+  script:
+    - |
+      io_uring="${IO_URING:-false}"
+      if [ "${VARIANT:-}" = "file-io" ]; then
+        io_uring=true
+      fi
+      options="--buildtype=debugoptimized -Denable_manpages=false"
+      options="$options -Denable_tests=false -Denable_io_uring=$io_uring"
+      options="$options -Denable_plugins=${PLUGINS:-true}"
+      options="$options -Dthread_support_level=${THREADS:-2}"
+      case "${VARIANT:-}" in
+        file-io)
+          options="$options -Denable_file_io=true"
+          ;;
+        standalone-asio)
+          options="$options -Duse_standalone_asio=true -Db_pch=false"
+          ;;
+        wolfssl)
+          options="$options -Duse_wolfssl=true"
+          curl -fL \
+            https://github.com/wolfSSL/wolfssl/archive/refs/tags/v5.9.4-stable.tar.gz \
+            -o /tmp/wolfssl-5.9.4-stable.tar.gz
+          echo 'a37624080dabb789f1f78acce758e9bdbbfad278bc73ab9ff3cdcd24d4aa9633daea1b82002bdf756219cd1d30da8083bdf1dfdc0c00d32565578ae288eb7e69  /tmp/wolfssl-5.9.4-stable.tar.gz' \
+            | sha512sum -c -
+          tar -xzf /tmp/wolfssl-5.9.4-stable.tar.gz -C /tmp
+          cmake -S /tmp/wolfssl-5.9.4-stable -B /tmp/wolfssl-build \
+            -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX="$PWD/.wolfssl" \
+            -DBUILD_SHARED_LIBS=ON -DWOLFSSL_ASIO=ON -DWOLFSSL_EXAMPLES=OFF
+          cmake --build /tmp/wolfssl-build --parallel 2
+          cmake --install /tmp/wolfssl-build
+          export PKG_CONFIG_PATH="$PWD/.wolfssl/lib/pkgconfig${PKG_CONFIG_PATH:+:$PKG_CONFIG_PATH}"
+          options="$options -Dcpp_args=-I$PWD/.wolfssl/include/wolfssl"
+          ;;
+        no-color)
+          options="$options -Ddisable_color=true"
+          ;;
+        static)
+          options="$options -Ddefault_library=static"
+          ;;
+        '') ;;
+        *)
+          echo "Unknown build variant: $VARIANT" >&2
+          exit 1
+          ;;
+      esac
+      meson setup build $options
+      meson compile -C build
+  artifacts:
+    when: on_failure
+    paths:
+      - build/meson-logs/
+    expire_in: 1 week
+
+.sanitizer-test:
+  extends: .linux
+  stage: test
+  variables:
+    UBSAN_OPTIONS: 'print_stacktrace=1:halt_on_error=1'
+  # Boost.Asio type erasure and custom clone() stacks require these exclusions.
+  script:
+    - >-
+      meson setup build --buildtype=debug -Db_sanitize=$SANITIZERS
+      -Dcpp_args='-fno-sanitize=vptr -fno-sanitize-address-use-after-scope'
+      -Dcpp_link_args=-fno-sanitize=vptr
+      -Denable_manpages=false -Denable_tests=true -Denable_gperf_tests=true
+    - meson compile -C build
+    - meson test -C build --no-rebuild --print-errorlogs $TEST_OPTIONS
+  artifacts:
+    when: always
+    reports:
+      junit: build/meson-logs/testlog.junit.xml
+    paths:
+      - build/meson-logs/
+    expire_in: 1 week
+
+sanitizer-address:
+  extends: .sanitizer-test
+  variables:
+    SANITIZERS: 'address,undefined'
+    ASAN_OPTIONS: 'detect_leaks=1:detect_stack_use_after_return=0:verify_asan_link_order=0:halt_on_error=1'
+    LSAN_OPTIONS: 'print_suppressions=0:suppressions=${CI_PROJECT_DIR}/.lsan-suppressions'
+    # ASan does not support Emilua's custom clone() stacks.
+    TEST_OPTIONS: >-
+      --no-suite ipc_actor1 --no-suite ipc_actor2 --no-suite ipc_actor3
+      --no-suite ipc_actor4 --no-suite ipc_actor_cache --no-suite libc_service
+
+sanitizer-undefined:
+  extends: .sanitizer-test
+  variables:
+    SANITIZERS: 'undefined'
+    TEST_OPTIONS: ''
+
 trigger-emilua-docs:
+  stage: docs
   trigger:
     project: emilua/docs
     branch: master
     strategy: depend
   rules:
     - if: '$CI_COMMIT_BRANCH =~ /^emilua-[0-9]+\.[0-9]+\.x$/'
+      changes:
+        - doc/**/*
