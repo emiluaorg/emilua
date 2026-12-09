@@ -27,6 +27,8 @@ include::pages/sandboxes.adoc[]
 
 include::pages/linux_namespaces.adoc[]
 
+include::pages/freebsd_jails.adoc[]
+
 include::pages/embedding.adoc[]
 
 :leveloffset: -1

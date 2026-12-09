@@ -1,0 +1,364 @@
+[id=_tutorial_freebsd_jails]
+= FreeBSD jails
+
+:_:
+
+ifeval::["{doctype}" == "manpage"]
+
+== Name
+
+Emilua - Lua execution engine
+
+== Description
+
+endif::[]
+
+In this tutorial, we will create a FreeBSD jail, inspect it from the host, and
+run an Emilua actor inside it. The guest will report a hostname and working
+directory that differ from the host's view.
+
+A jail gives a group of processes a restricted view of the system. Jails are
+useful for containers because they combine filesystem isolation, process and
+network restrictions, and administrative boundaries while sharing the host
+kernel. Emilua exposes the jail lifecycle directly, so we can observe each step
+without hiding it behind a container manager.
+
+We will use `/var/empty` as the jail root. This directory already exists on a
+standard FreeBSD system and intentionally contains no files. The actor's Lua
+source will come from `source_tree_cache`, so we do not need to install a
+FreeBSD root filesystem or copy an executable into the jail.
+
+== Before we begin
+
+We need:
+
+* FreeBSD and Emilua.
+* Root privilege on the host. Creating, attaching to, and removing the jail in
+  this tutorial requires the superuser; an ordinary jail does not provide an
+  unprivileged creation API.
+* The `/var/empty` directory.
+
+Save the complete examples with a `.lua` suffix and run them as
+`emilua FILE.lua`. Use a host where you may create a jail named
+`emilua-tutorial`. We will remove the jail at the end of each exercise and also
+install a Lua cleanup handler in case a later step fails.
+
+== Discover the available jail parameters
+
+FreeBSD kernels and modules can add jail parameters. Before writing a jail
+configuration, we can ask the running kernel which parameters it supports.
+
+Save the following as `jail-params.lua`:
+
+[source,lua]
+----
+local system = require 'system'
+
+local supported = {}
+for _, name in ipairs(system.jailparam_all()) do
+    supported[name] = true
+end
+
+for _, name in ipairs{
+    'name', 'path', 'host.hostname', 'persist', 'ip4', 'ip6', 'children.max'
+} do
+    print(name .. ':', supported[name] and 'available' or 'missing')
+end
+----
+
+Run it as an ordinary user:
+
+[source,console]
+----
+$ emilua jail-params.lua
+name: available
+path: available
+host.hostname: available
+persist: available
+ip4: available
+ip6: available
+children.max: available
+----
+
+All of these parameters should be available. `system.jailparam_all()` is most
+useful when a program needs optional or module-provided parameters and wants to
+check them instead of assuming a particular kernel configuration.
+
+== Create, inspect, and remove a jail
+
+We will now create a jail with no processes of its own. The `persist` parameter
+keeps it present until we remove it explicitly. We also disable IPv4 and IPv6,
+so this exercise makes no network configuration changes.
+
+Save the following as `jail-lifecycle.lua`:
+
+[source,lua]
+----
+local fs = require 'filesystem'
+local system = require 'system'
+
+assert(
+    fs.exists(fs.path.new('/var/empty')),
+    '/var/empty does not exist on this FreeBSD system')
+
+local jid
+scope_cleanup_push(function()
+    if jid then
+        system.jail_remove(jid)
+    end
+end)
+
+jid = system.jail_set({
+    name = 'emilua-tutorial',
+    path = '/var/empty',
+    ['host.hostname'] = 'emilua-jail',
+    ip4 = 'disable',
+    ip6 = 'disable',
+    persist = true,
+    ['children.max'] = '0',
+    ['enforce_statfs'] = '2'
+}, {'create'})
+print('created jail:', jid)
+
+local observed_jid, params = system.jail_get{
+    'host.hostname', 'path', 'ip4', 'ip6',
+    ['jid'] = tostring(jid)
+}
+print('observed jail:', observed_jid)
+print('hostname:', params['host.hostname'])
+print('path:', params.path)
+print('IPv4:', params.ip4)
+print('IPv6:', params.ip6)
+
+system.jail_remove(jid)
+jid = nil
+print('removed jail:', observed_jid)
+----
+
+Run it with host root:
+
+[source,console]
+----
+# emilua jail-lifecycle.lua
+created jail: 3
+observed jail: 3
+hostname: emilua-jail
+path: /var/empty
+IPv4: disable
+IPv6: disable
+removed jail: 3
+----
+
+The JID will probably differ. Notice that creation returns a numeric jail ID,
+which we then use both to retrieve parameters and to remove exactly the same
+jail.
+
+`system.jail_set()` accepts string and boolean values. `{'create'}` selects
+creation rather than modification of an existing jail. `system.jail_get()` uses
+array entries for the values we want and the named `jid` entry as the filter.
+Its return values are the observed JID and a table of requested parameters.
+
+The jail survives even though no process runs in it because `persist=true` was
+set. The cleanup handler is important for the opposite reason: without it, an
+error after creation could leave this persistent jail behind. At the normal end
+of the program we remove the jail and clear `jid` so the cleanup handler does not
+remove it twice.
+
+== Run an actor inside the jail
+
+We will reuse the same jail configuration, but this time a subprocess actor will
+attach to it. `C.jail_attach()` runs in `init.script`, before the guest module
+starts.
+
+The guest will report its hostname, current working directory, and whether it
+can see `/etc`. The host will independently inspect the jail before removing it.
+
+Save the following as `jail-actor.lua`:
+
+[source,lua]
+----
+local fs = require 'filesystem'
+local inbox = require 'inbox'
+local ip = require 'ip'
+local system = require 'system'
+
+local guest_source = {}
+guest_source['guest.lua'] = [[
+    local fs = require 'filesystem'
+    local inbox = require 'inbox'
+    local ip = require 'ip'
+
+    local request = inbox:receive()
+    request.dest:send{
+        hostname = ip.host_name(),
+        cwd = tostring(fs.current_working_directory()),
+        has_etc = fs.exists(fs.path.new('/etc'))
+    }
+]]
+
+local jid
+scope_cleanup_push(function()
+    if jid then
+        system.jail_remove(jid)
+    end
+end)
+
+jid = system.jail_set({
+    name = 'emilua-tutorial',
+    path = '/var/empty',
+    ['host.hostname'] = 'emilua-jail',
+    ip4 = 'disable',
+    ip6 = 'disable',
+    persist = true,
+    ['children.max'] = '0',
+    ['enforce_statfs'] = '2'
+}, {'create'})
+
+local init_script = string.format([[
+    C.jail_attach(%d)
+]], jid)
+
+local guest = spawn_vm{
+    module = fs.path.new('/guest.lua'),
+    subprocess = {
+        source_tree_cache = guest_source,
+        init = { script = init_script },
+        stdout = 'share',
+        stderr = 'share'
+    }
+}
+
+print('host before:', ip.host_name())
+guest:send{ dest = inbox }
+local result = inbox:receive()
+print('guest hostname:', result.hostname)
+print('guest working directory:', result.cwd)
+print('guest sees /etc:', result.has_etc)
+
+local observed_jid, params = system.jail_get{
+    'name', 'host.hostname', 'path',
+    ['jid'] = tostring(jid)
+}
+print(
+    'host sees jail:', observed_jid, params.name,
+    params['host.hostname'], params.path)
+
+system.jail_remove(jid)
+jid = nil
+print('host after:', ip.host_name())
+print('removed jail:', observed_jid)
+----
+
+Run it with host root:
+
+[source,console]
+----
+# emilua jail-actor.lua
+host before: host.example
+guest hostname: emilua-jail
+guest working directory: /
+guest sees /etc: false
+host sees jail: 3 emilua-tutorial emilua-jail /var/empty
+host after: host.example
+removed jail: 3
+----
+
+The hostname and JID on the host will match your environment. Notice the three
+guest observations:
+
+* `ip.host_name()` returns `emilua-jail`, while the host hostname is unchanged.
+* The working directory is `/` because attaching to a jail changes both the root
+  and current directories to the jail's root.
+* `/etc` is absent because the guest sees `/var/empty`, not the host's `/etc`.
+
+The guest module comes from `guest_source`. No `/guest.lua` file exists in the
+jail. This is the same `source_tree_cache` mechanism we can use for actors with
+no filesystem access.
+
+== Understand the lifecycle and process roles
+
+The host actor and the jailed actor run in different processes. Emilua's host
+actor asks its supervisor to create a subprocess; the subprocess then runs
+`init.script` and attaches itself to the jail. Only after that attachment
+succeeds does the guest module run.
+
+[source,text]
+----
+Host Emilua process — not jailed
+├─ host actor
+│  ├─ creates, inspects, and removes the jail
+│  └─ exchanges messages with the guest actor
+└─ Emilua supervisor — not jailed
+   └─ subprocess actor
+      ├─ init.script: C.jail_attach(jid)
+      └─ guest module: guest.lua from source_tree_cache
+----
+
+Attaching to a jail does not allocate a new PID number space; guest processes
+keep their host-wide PIDs. The JID identifies the jail, not a process, so it
+cannot be used as a replacement for a process handle.
+
+`C.jail_attach()` changes the calling subprocess; it does not attach the host
+actor or the supervisor. This is why the host can continue to query and remove
+the jail after receiving the guest's report.
+
+The default `init.script` error behavior matters here. A failed jail attachment
+aborts initialization instead of accidentally running the guest outside the
+jail.
+
+=== Creation and attachment can also be combined
+
+This tutorial creates the jail on the host because that makes inspection and
+cleanup easy to observe. Emilua also exposes `C.jail_set()` in `init.script` with
+the flags `create` and `attach`. That form creates the jail and attaches the
+calling subprocess in one operation. Use it when the subprocess should own the
+creation step; retain a host-side name or JID for management and cleanup.
+
+== Choose the networking model deliberately
+
+The exercises set `ip4='disable'` and `ip6='disable'`. This is stronger than
+leaving the address list empty and avoids any host network changes.
+
+FreeBSD offers two broader networking models:
+
+* A shared-stack jail uses the host network stack. `ip4.addr` and `ip6.addr`
+  restrict the addresses available to the jail; the `jail` command can also
+  manage interface aliases.
+* A VNET jail uses `vnet='new'` to obtain a separate virtual network stack. It
+  requires kernel VIMAGE support and separate interface and routing setup.
+
+Disabling IP traffic, restricting shared-stack addresses, and creating a VNET are
+different choices. Do not enable `allow.raw_sockets`, interface changes, or VNET
+interfaces unless the workload needs them.
+
+== Understand the security boundary
+
+A jail is not just a hostname change. Its root, network policy, process
+visibility, and permitted operations come from its parameters. In this tutorial:
+
+* `children.max='0'` prevents nested child jails.
+* `enforce_statfs='2'` keeps the default restrictions on mount-point visibility.
+* No `allow.mount`, `allow.raw_sockets`, or similar privileges are granted.
+* No devfs is mounted into the empty jail.
+
+A production launcher should also consider resource limits through `rctl`,
+appropriate devfs rules, and the user credentials under which the application
+runs. These choices follow the existing application's needs; the tutorial does
+not assume that the application will be modified for a different sandboxing
+model.
+
+== Where to go next
+
+Repeat `jail-actor.lua` and change the jail hostname. Both guest output lines for
+the hostname should change, while the host hostname remains unchanged. Then add
+a file under a directory you deliberately expose to the jail and check how the
+guest's view changes. Revert each change before trying the next one.
+
+For system configuration and production options, continue with:
+
+* https://docs.freebsd.org/en/books/handbook/jails/[The FreeBSD Handbook chapter
+  on jails and containers]
+* https://man.freebsd.org/cgi/man.cgi?query=jail&sektion=8[`jail(8)`] for core
+  parameters, networking, and jail management
+* https://man.freebsd.org/cgi/man.cgi?query=jail_set&sektion=2[`jail_set(2)`] for
+  the underlying lifecycle and attachment calls
