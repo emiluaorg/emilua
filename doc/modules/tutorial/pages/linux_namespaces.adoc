@@ -709,11 +709,10 @@ is up when the guest starts. To make that visible, run `ip address show dev lo`
 with the same two `setns_*` descriptors before closing them; the interface should
 be `UP`.
 
-Use `setns_user` and `setns_net`, not the old `nsenter_*` option names. Emilua
-enters the user namespace before the other namespaces. That ordering gives the
-helper the capabilities needed for the network namespace owned by the guest's
-user namespace. After `ip` exits, the parent closes its descriptor copies and
-releases the child.
+Emilua enters the user namespace before the other namespaces. That ordering
+gives the helper the capabilities needed for the network namespace owned by the
+guest's user namespace. After `ip` exits, the parent closes its descriptor
+copies and releases the child.
 
 Loopback setup is deliberately the end of the hands-on networking exercise.
 External connectivity is a separate policy choice:
