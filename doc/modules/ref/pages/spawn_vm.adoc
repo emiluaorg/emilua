@@ -80,6 +80,9 @@ TIP: A thread pool is one type of an execution context. The API prefers the term
 “context” as it's more general than “thread pool”.
 
 `concurrency_hint: integer|"unsafe_io"|"unsafe" = 0`::
+// Keep the + below: without it, Asciidoctor 2.2.6 attaches the nested NOTE to
+// this outer option instead of the integer value.
++
 
 `integer`::: A suggestion to the new thread pool (`inherit_context` should be `false`) as to
 the number of active threads that should be used for scheduling
@@ -136,6 +139,9 @@ be the master VM in the process and can no longer recover its previous role as
 the master VM.
 
 `subprocess: table|nil`::
+// Keep the + below: without it, Asciidoctor 2.2.6 attaches the nested NOTE to
+// this outer option instead of the table value.
++
 
 `table`::: Spawn the actor in a new subprocess.
 +
