@@ -199,7 +199,15 @@ are summarized in the short list below.
   exploited in the container]. `ETXTBSY` will hinder the ability from the
   container to meddle with `"/proc/self/exe"`, and `ETXTBSY` is guaranteed by
   the existence of the supervisor process (even if the main process exits, the
-  supervisor will stay alive).
+  supervisor will stay alive). Nor does `openat()` let the container reach
+  files next to the executable. If a descriptor for the executable is used as
+  `dirfd` to open `"../sibling-file"`, path resolution fails with `ENOTDIR`
+  because the descriptor refers to a regular file, not a directory. `fchmod()`
+  presents a different problem: it works on a read-only fd and does not require
+  opening the file for writing, so a container whose credentials permit
+  `fchmod()` can still change the host executable's mode, including the
+  set-user-ID and set-group-ID bits. Keeping the supervisor alive therefore does
+  not protect the executable's metadata.
 
 The output from tools such as `top` start to become rather cool when you play
 with nested containers:
