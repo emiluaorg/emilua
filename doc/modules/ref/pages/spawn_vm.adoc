@@ -285,6 +285,17 @@ The object is consumed by the call and cannot be reused elsewhere afterwards.
 TIP: It's wise to combine this with a real syscall firewall (e.g. FreeBSD's
 Capsicum, Linux's seccomp).
 
+=== Subprocess supervision
+
+The VM that spawns an IPC-based actor supervises the direct child process.
+When that VM is closed, the runtime sends `SIGKILL` to every non-detached direct
+IPC child. Emilua signals only the direct child; it does not recursively signal
+the child's descendants.
+
+Use `detach()` on the returned channel to disable this supervision. Closing the
+channel neither sends `SIGKILL` nor detaches the child: if the spawning VM is
+subsequently closed, the runtime still sends `SIGKILL` to that child.
+
 == `channel` functions
 
 === `send(self, msg)`
