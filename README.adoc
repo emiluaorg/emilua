@@ -30,7 +30,10 @@ Features:
   published on Gitlab after AppVeyor build.
 * https://aur.archlinux.org/packages/emilua/[ArchLinux]: Emilua is available on
   AUR.
-* https://guix.gnu.org/[GUIX]: Emilua is available from the main repository.
+* https://guix.gnu.org/[GUIX]: Emilua and its plugins are available from the
+  https://gitlab.com/emilua/guix-channel[Emilua Guix channel].
+* https://gentoo.org/[Gentoo]: Emilua and plugin packages are available from
+  https://gitlab.com/emilua/gentoo-overlay[Emilua's Gentoo overlay].
 * https://nixos.org/[NixOS]: Emilua is available from the unstable repository.
 * https://launchpad.net/~manipuladordedados/+archive/ubuntu/emilua[Ubuntu]:
   Emilua is available for Ubuntu via this PPA repository.
