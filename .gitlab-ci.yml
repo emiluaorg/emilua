@@ -1,0 +1,7 @@
+trigger-emilua-docs:
+  trigger:
+    project: emilua/docs
+    branch: master
+    strategy: depend
+  rules:
+    - if: '$CI_COMMIT_BRANCH =~ /^emilua-[0-9]+\.[0-9]+\.x$/'
