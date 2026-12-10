@@ -211,27 +211,14 @@ install_data(
     install_tag : 'devel',
 )
 
+# The manpage generation lives in its own meson project under doc/ (cf.
+# <https://gitlab.com/emilua/emilua/-/issues/174>). The targets are shared
+# with doc/meson.build through doc/gen/meson.build so both entry points use
+# the same rules.
 if get_option('enable_manpages')
-    asciidoctor = find_program('asciidoctor', native : true)
-    custom_target(
-        'manpages',
-        build_by_default : true,
-        command : [
-            asciidoctor,
-            '--backend=manpage',
-            '--attribute=VERSION=' + meson.project_version() +
-            get_option('version_suffix'),
-            '--out-file=@OUTPUT@',
-            '@INPUT@',
-        ],
-        output : '@BASENAME@',
-        input : 'doc/man/emilua.1.adoc',
-        install : true,
-        install_dir : get_option('mandir') / 'man1',
-        install_tag : 'man',
-    )
-
-    subdir('doc')
+    emilua_doc_version = meson.project_version() + get_option('version_suffix')
+    doc_root = meson.project_source_root() / 'doc'
+    subdir('doc/gen')
 endif
 
 if get_option('disable_color') or host_machine.system() == 'windows'

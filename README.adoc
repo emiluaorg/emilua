@@ -71,6 +71,18 @@ pages will be installed in the section `3em` ("em" stands for Emilua
 Module). Tutorial pages will be installed in section 7, but every page in this
 section will be prefixed by "emilua-".
 
+Doc generation lives in its own meson project under `doc/`, and the manpages
+can also be built independently from the rest of the tree. This separation is
+useful for packagers that want to landlock the doc build so the
+asciidoctor/ruby toolchain can't tamper with the rest of the build:
+
+[source,sh]
+----
+cd doc
+meson setup build
+ninja -C build
+----
+
 == Dependencies
 
 * Meson 1.2.0 or later.

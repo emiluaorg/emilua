@@ -1,0 +1,4 @@
+option(
+    'version_suffix', type : 'string', value : '',
+    description : 'A suffix string to append to version string'
+)
