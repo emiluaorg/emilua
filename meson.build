@@ -450,8 +450,11 @@ libemilua_main_dep = declare_dependency(
 
 libc_service_src = []
 
-if meson.get_compiler('cpp').has_define(
-    '__BIONIC__', prefix : '#include <sys/cdefs.h>')
+if (
+    meson.get_compiler('cpp').has_header('sys/cdefs.h') and
+    meson.get_compiler('cpp').has_define(
+        '__BIONIC__', prefix : '#include <sys/cdefs.h>')
+)
     libc_service_src += 'src/linux/bionic/libc_service.cpp'
 elif host_machine.system() == 'linux'
     if (
