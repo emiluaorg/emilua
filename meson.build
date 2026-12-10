@@ -40,7 +40,7 @@ endif
 luajit = dependency('luajit', version : '>=2.1.0')
 boost = dependency(
     'boost',
-    version : '>=1.92',
+    version : host_machine.system() == 'windows' ? '>=1.91' : '>=1.92',
     modules : boost_modules,
 )
 fmt = dependency('fmt', version : '>=8.0')
