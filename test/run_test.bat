@@ -26,7 +26,7 @@ DEL "%TEMP%\emilua-test\%~n3" 2> NUL
 
 IF ERRORLEVEL 1 EXIT /B %ERRORLEVEL%
 
-SET /P ACTUAL_EXIT_CODE=<"%TEMP%\emilua-test\%~n3"
+FOR /F "usebackq" %%A IN ("%TEMP%\emilua-test\%~n3") DO SET "ACTUAL_EXIT_CODE=%%A"
 DEL "%TEMP%\emilua-test\%~n3"
 IF NOT "%ACTUAL_EXIT_CODE%"=="%EXPECTED_EXIT_CODE%" (
     ECHO Expected exit status %EXPECTED_EXIT_CODE%, got %ACTUAL_EXIT_CODE% 1>&2
