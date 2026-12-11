@@ -8,6 +8,8 @@ EMILUA_GPERF_DECLS_BEGIN(includes)
 #include <boost/container/small_vector.hpp>
 #include <boost/scope_exit.hpp>
 
+#include <charconv>
+
 #include <sys/capsicum.h>
 #include <sys/procdesc.h>
 #include <sys/procctl.h>
