@@ -11,6 +11,7 @@
 #include <boost/predef/os/macos.h>
 #include <boost/predef/os/unix.h>
 #include <boost/predef/os/bsd.h>
+#include <boost/predef/platform/android.h>
 #include <boost/version.hpp>
 #include <boost/config.hpp>
 
@@ -755,12 +756,12 @@ public:
         ContextType context;
         std::filesystem::path import_root;
     };
-#if BOOST_OS_MACOS
-    // macOS doesn't add a std::hash<> specialization for fs::path
+#if BOOST_OS_MACOS || BOOST_PLAT_ANDROID
+    // Older libc++ doesn't add a std::hash<> specialization for fs::path
     std::map<std::filesystem::path, import_data> import_tree;
-#else // BOOST_OS_MACOS
+#else // BOOST_OS_MACOS || BOOST_PLAT_ANDROID
     std::unordered_map<std::filesystem::path, import_data> import_tree;
-#endif // BOOST_OS_MACOS
+#endif // BOOST_OS_MACOS || BOOST_PLAT_ANDROID
 
     // Use it to detect cycles when loading modules from external packages.
     std::set<std::string, TransparentStringComp> visited_external_packages;
