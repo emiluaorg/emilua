@@ -16,6 +16,13 @@ EMILUA_GPERF_DECLS_BEGIN(includes)
 #include <linux/filter.h>
 #include <grp.h>
 
+#ifndef MOVE_MOUNT_BENEATH
+#define MOVE_MOUNT_BENEATH 0x00000200
+#endif
+#ifndef FSCONFIG_CMD_CREATE_EXCL
+#define FSCONFIG_CMD_CREATE_EXCL 8
+#endif
+
 #include <boost/scope_exit.hpp>
 
 #define EMILUA_DETAIL_INT_CONSTANT(X) \
