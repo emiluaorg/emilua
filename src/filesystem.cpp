@@ -3,6 +3,7 @@
 
 EMILUA_GPERF_DECLS_BEGIN(includes)
 #include <boost/predef/library/std.h>
+#include <boost/predef/platform/android.h>
 
 #include <emilua/file_descriptor.hpp>
 #include <emilua/filesystem.hpp>
@@ -1778,14 +1779,14 @@ static int file_status_mt_eq(lua_State* L)
 {
     auto st1 = static_cast<fs::file_status*>(lua_touserdata(L, 1));
     auto st2 = static_cast<fs::file_status*>(lua_touserdata(L, 2));
-#if BOOST_OS_MACOS
+#if BOOST_OS_MACOS || BOOST_PLAT_ANDROID
     lua_pushboolean(
         L,
         st1->type() == st2->type() &&
         st1->permissions() == st2->permissions());
-#else // BOOST_OS_MACOS
+#else // BOOST_OS_MACOS || BOOST_PLAT_ANDROID
     lua_pushboolean(L, *st1 == *st2);
-#endif // BOOST_OS_MACOS
+#endif // BOOST_OS_MACOS || BOOST_PLAT_ANDROID
     return 1;
 }
 
