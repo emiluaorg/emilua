@@ -149,10 +149,18 @@ build_preload_libc = (
     not fully_static_build or meson.version().version_compare('>=1.13.0')
 )
 
+luabcxxd_link_args = []
+if meson.is_cross_build() and host_machine.system() == 'android'
+  # Let Meson's exe_wrapper run the target generator with user-mode QEMU.
+  # A static binary needs no Android rootfs on the build host.
+  luabcxxd_link_args += ['-static']
+endif
+
 emiluabcxxd = executable(
     'luabcxxd',
     'tool/luabcxxd.cpp',
     dependencies : [ luajit ],
+    link_args : luabcxxd_link_args,
     implicit_include_directories : false,
     install : true,
     install_dir : get_option('libexecdir') / 'emilua',
