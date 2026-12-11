@@ -542,7 +542,8 @@ void fill_emilua_path(app_context& appctx)
 #endif // BOOST_OS_WINDOWS
 
 #if BOOST_OS_WINDOWS
-const asio::execution_context::service_maker& (*main_ctx_service_maker)() = []()
+const asio::execution_context::service_maker& (*main_ctx_service_maker)() =
+    []() -> const asio::execution_context::service_maker&
 #else // BOOST_OS_WINDOWS
 # if defined(EMILUA_STATIC_BUILD)
 [[gnu::weak]]
