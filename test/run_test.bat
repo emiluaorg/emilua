@@ -22,7 +22,7 @@ IF ERRORLEVEL 1 (
 MKDIR "%TEMP%\emilua-test" 2> NUL
 DEL "%TEMP%\emilua-test\%~n3" 2> NUL
 
-( "%EMILUA_BIN%" "%3.lua" 2>&1 & CALL ECHO %%ERRORLEVEL%% > "%TEMP%\emilua-test\%~n3" ) | "%AWK_BIN%" -v "TEST=%3" -f "%APPVEYOR_FIXUP%" -f "%ERRNO_SED%" -f "%2"
+( "%EMILUA_BIN%" "%3.lua" 2>&1 & ^> "%TEMP%\emilua-test\%~n3" CALL ECHO %%^^ERRORLEVEL%% ) | "%AWK_BIN%" -v "TEST=%3" -f "%APPVEYOR_FIXUP%" -f "%ERRNO_SED%" -f "%2"
 
 IF ERRORLEVEL 1 EXIT /B %ERRORLEVEL%
 
