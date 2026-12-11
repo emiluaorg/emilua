@@ -7,6 +7,9 @@
 #include <iostream>
 #include <charconv>
 
+#include <boost/predef/platform/android.h>
+#include <cstring>
+
 #include <fmt/ostream.h>
 #include <fmt/format.h>
 
@@ -821,9 +824,12 @@ static int child_main(void*)
             static void* (*const volatile memset_ptr)(void*, int, std::size_t) =
                 std::memset;
             memset_ptr(allocator.buffer, 0, allocator.next - allocator.buffer);
-#else // BOOST_OS_MACOS
+#elif BOOST_PLAT_ANDROID
+            memset_explicit(
+                allocator.buffer, 0, allocator.next - allocator.buffer);
+#else // BOOST_OS_MACOS || BOOST_PLAT_ANDROID
             explicit_bzero(allocator.buffer, allocator.next - allocator.buffer);
-#endif // BOOST_OS_MACOS
+#endif // BOOST_OS_MACOS || BOOST_PLAT_ANDROID
             free(allocator.buffer);
         };
 
@@ -943,9 +949,11 @@ static int child_main(void*)
             static void* (*const volatile memset_ptr)(void*, int, std::size_t) =
                 std::memset;
             memset_ptr(buffer.data(), 0, buffer.size());
-#else // BOOST_OS_MACOS
+#elif BOOST_PLAT_ANDROID
+            memset_explicit(buffer.data(), 0, buffer.size());
+#else // BOOST_OS_MACOS || BOOST_PLAT_ANDROID
             explicit_bzero(buffer.data(), buffer.size());
-#endif // BOOST_OS_MACOS
+#endif // BOOST_OS_MACOS || BOOST_PLAT_ANDROID
 
 #if BOOST_OS_LINUX
             if (prctl(PR_SET_DUMPABLE, 0) == -1) {
@@ -1038,9 +1046,11 @@ static int child_main(void*)
             static void* (*const volatile memset_ptr)(void*, int, std::size_t) =
                 std::memset;
             memset_ptr(buffer.data(), 0, buffer.size());
-#else // BOOST_OS_MACOS
+#elif BOOST_PLAT_ANDROID
+            memset_explicit(buffer.data(), 0, buffer.size());
+#else // BOOST_OS_MACOS || BOOST_PLAT_ANDROID
             explicit_bzero(buffer.data(), buffer.size());
-#endif // BOOST_OS_MACOS
+#endif // BOOST_OS_MACOS || BOOST_PLAT_ANDROID
             buffer.clear();
             buffer.shrink_to_fit();
             return emilua::app_context::ipc_actor_service_main(
@@ -1479,9 +1489,11 @@ int app_context::ipc_actor_service_main(int sockfd)
         static void* (*const volatile memset_ptr)(void*, int, std::size_t) =
             std::memset;
         memset_ptr(args.s, 0, args.n);
-#else // BOOST_OS_MACOS
+#elif BOOST_PLAT_ANDROID
+        memset_explicit(args.s, 0, args.n);
+#else // BOOST_OS_MACOS || BOOST_PLAT_ANDROID
         explicit_bzero(args.s, args.n);
-#endif // BOOST_OS_MACOS
+#endif // BOOST_OS_MACOS || BOOST_PLAT_ANDROID
     }
     {
         // we don't use clearenv() because it's unsafe when we manipulate
