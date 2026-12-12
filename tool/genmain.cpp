@@ -41,13 +41,16 @@ local bio = require 'bio'
 local fs = require 'filesystem'
 
 local input
+local output
+local depfile
 do
     local arguments = system.arguments
     table.remove(arguments, 2)
     table.remove(arguments, 1)
-    if #arguments ~= 1 then
+    if #arguments ~= 1 and #arguments ~= 3 then
         stream.write_all(system.err, byte_span.append(
-            'Usage:\n', '\n', 'genmain directory/containing/init.lua\n'))
+            'Usage:\n', '\n',
+            'genmain directory/containing/init.lua [output.cpp depfile.d]\n'))
         system.exit(1)
     end
     input = fs.path.new(arguments[1]):lexically_normal()
@@ -56,9 +59,14 @@ do
             '{:?} is not a directory\n', tostring(input)))
         system.exit(1)
     end
+    if #arguments == 3 then
+        output = fs.path.new(arguments[2]):to_generic()
+        depfile = fs.path.new(arguments[3])
+    end
 end
 
 local source_tree = {}
+local source_files = {}
 
 for entry in fs.recursive_directory_iterator(input) do
     local k = entry.path
@@ -70,10 +78,28 @@ for entry in fs.recursive_directory_iterator(input) do
         v = ''
     end
 
+    table.insert(source_files, k:to_generic())
     k = fs.path.from_generic('/dev/null/NUL/app') / k:lexically_relative(input)
     source_tree[k:to_generic()] = format('{:?}', tostring(v))
 
     ::continue::
+end
+
+if depfile then
+    local function escape_makefile_path(path)
+        path = path:gsub('%$', '$$')
+        path = path:gsub('([ \t#])', '\\%1')
+        return path
+    end
+
+    table.sort(source_files)
+    local contents = {escape_makefile_path(output), ':'}
+    for _, path in ipairs(source_files) do
+        table.insert(contents, ' ')
+        table.insert(contents, escape_makefile_path(path))
+    end
+    table.insert(contents, '\n')
+    bio.write_file(depfile, table.concat(contents))
 end
 
 stream.write_all(system.out, byte_span.append(
@@ -274,6 +300,37 @@ static int read_file(lua_State* L)
     return 1;
 }
 
+static int write_file(lua_State* L)
+{
+    using emilua::push;
+    using emilua::rawgetp;
+
+    auto path = static_cast<fs::path*>(lua_touserdata(L, 1));
+    if (!path || !lua_getmetatable(L, 1)) {
+        push(L, std::errc::invalid_argument, "arg", 1);
+        return lua_error(L);
+    }
+    rawgetp(L, LUA_REGISTRYINDEX, &emilua::filesystem_path_mt_key);
+    if (!lua_rawequal(L, -1, -2)) {
+        push(L, std::errc::invalid_argument, "arg", 1);
+        return lua_error(L);
+    }
+
+    luaL_checktype(L, 2, LUA_TSTRING);
+    auto contents = emilua::tostringview(L, 2);
+    std::ofstream file{*path, std::ios::out | std::ios::trunc |
+                       std::ios::binary};
+    file.imbue(std::locale::classic()); //< paranoia
+    file.write(contents.data(), contents.size());
+    file.close();
+
+    if (file.rdstate() != std::ios_base::goodbit) {
+        push(L, std::io_errc::stream);
+        return lua_error(L);
+    }
+    return 0;
+}
+
 std::error_code bio::init_lua_module(
     std::shared_lock<std::shared_mutex>&, emilua::vm_context& /*vm_ctx*/,
     lua_State* L)
@@ -282,6 +339,10 @@ std::error_code bio::init_lua_module(
 
     lua_pushliteral(L, "read_file");
     lua_pushcfunction(L, read_file);
+    lua_rawset(L, -3);
+
+    lua_pushliteral(L, "write_file");
+    lua_pushcfunction(L, write_file);
     lua_rawset(L, -3);
 
     return {};
