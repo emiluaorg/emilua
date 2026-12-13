@@ -20,6 +20,14 @@ EMILUA_GPERF_DECLS_BEGIN(includes)
 #include <sys/syscall.h>
 #include <fcntl.h>
 
+#if BOOST_PLAT_ANDROID
+# define EMILUA_DETAIL_USE_MOUNT_SYSCALLS
+#endif
+#ifndef MOUNT_ATTR_SIZE_VER0
+# include <linux/mount.h>
+# define EMILUA_DETAIL_USE_MOUNT_SYSCALLS
+#endif
+
 #ifndef MOVE_MOUNT_BENEATH
 #define MOVE_MOUNT_BENEATH 0x00000200
 #endif
@@ -1288,11 +1296,11 @@ int posix_mt_index(lua_State* L)
                         std::exit(1);
                     }
 
-#if BOOST_PLAT_ANDROID
+#ifdef EMILUA_DETAIL_USE_MOUNT_SYSCALLS
                     int res = syscall(SYS_fsopen, pathname, flags);
-#else // BOOST_PLAT_ANDROID
+#else // EMILUA_DETAIL_USE_MOUNT_SYSCALLS
                     int res = fsopen(pathname, flags);
-#endif // BOOST_PLAT_ANDROID
+#endif // EMILUA_DETAIL_USE_MOUNT_SYSCALLS
                     int last_error = (res == -1) ? errno : 0;
                     CHECK_LAST_ERROR(L, last_error, "fsopen");
                     lua_pushinteger(L, res);
@@ -1309,11 +1317,11 @@ int posix_mt_index(lua_State* L)
                     unsigned int flags = luaL_checkinteger(L, 2);
                     unsigned int msflags = luaL_checkinteger(L, 3);
 
-#if BOOST_PLAT_ANDROID
+#ifdef EMILUA_DETAIL_USE_MOUNT_SYSCALLS
                     int res = syscall(SYS_fsmount, fd, flags, msflags);
-#else // BOOST_PLAT_ANDROID
+#else // EMILUA_DETAIL_USE_MOUNT_SYSCALLS
                     int res = fsmount(fd, flags, msflags);
-#endif // BOOST_PLAT_ANDROID
+#endif // EMILUA_DETAIL_USE_MOUNT_SYSCALLS
                     int last_error = (res == -1) ? errno : 0;
                     CHECK_LAST_ERROR(L, last_error, "fsmount");
                     lua_pushinteger(L, res);
@@ -1358,12 +1366,12 @@ int posix_mt_index(lua_State* L)
                         std::exit(1);
                     }
 
-#if BOOST_PLAT_ANDROID
+#ifdef EMILUA_DETAIL_USE_MOUNT_SYSCALLS
                     int res = syscall(
                         SYS_move_mount, fdirfd, fpath, tdirfd, tpath, flags);
-#else // BOOST_PLAT_ANDROID
+#else // EMILUA_DETAIL_USE_MOUNT_SYSCALLS
                     int res = move_mount(fdirfd, fpath, tdirfd, tpath, flags);
-#endif // BOOST_PLAT_ANDROID
+#endif // EMILUA_DETAIL_USE_MOUNT_SYSCALLS
                     int last_error = (res == -1) ? errno : 0;
                     CHECK_LAST_ERROR(L, last_error, "move_mount");
                     lua_pushinteger(L, res);
@@ -1408,11 +1416,11 @@ int posix_mt_index(lua_State* L)
                         std::exit(1);
                     }
 
-#if BOOST_PLAT_ANDROID
+#ifdef EMILUA_DETAIL_USE_MOUNT_SYSCALLS
                     int res = syscall(SYS_fsconfig, fd, cmd, key, value, aux);
-#else // BOOST_PLAT_ANDROID
+#else // EMILUA_DETAIL_USE_MOUNT_SYSCALLS
                     int res = fsconfig(fd, cmd, key, value, aux);
-#endif // BOOST_PLAT_ANDROID
+#endif // EMILUA_DETAIL_USE_MOUNT_SYSCALLS
                     int last_error = (res == -1) ? errno : 0;
                     CHECK_LAST_ERROR(L, last_error, "fsconfig");
                     lua_pushinteger(L, res);
@@ -1442,11 +1450,11 @@ int posix_mt_index(lua_State* L)
                         std::exit(1);
                     }
 
-#if BOOST_PLAT_ANDROID
+#ifdef EMILUA_DETAIL_USE_MOUNT_SYSCALLS
                     int res = syscall(SYS_fspick, dirfd, pathname, flags);
-#else // BOOST_PLAT_ANDROID
+#else // EMILUA_DETAIL_USE_MOUNT_SYSCALLS
                     int res = fspick(dirfd, pathname, flags);
-#endif // BOOST_PLAT_ANDROID
+#endif // EMILUA_DETAIL_USE_MOUNT_SYSCALLS
                     int last_error = (res == -1) ? errno : 0;
                     CHECK_LAST_ERROR(L, last_error, "fspick");
                     lua_pushinteger(L, res);
@@ -1476,11 +1484,11 @@ int posix_mt_index(lua_State* L)
                         std::exit(1);
                     }
 
-#if BOOST_PLAT_ANDROID
+#ifdef EMILUA_DETAIL_USE_MOUNT_SYSCALLS
                     int res = syscall(SYS_open_tree, dirfd, pathname, flags);
-#else // BOOST_PLAT_ANDROID
+#else // EMILUA_DETAIL_USE_MOUNT_SYSCALLS
                     int res = open_tree(dirfd, pathname, flags);
-#endif // BOOST_PLAT_ANDROID
+#endif // EMILUA_DETAIL_USE_MOUNT_SYSCALLS
                     int last_error = (res == -1) ? errno : 0;
                     CHECK_LAST_ERROR(L, last_error, "open_tree");
                     lua_pushinteger(L, res);
@@ -1574,13 +1582,13 @@ int posix_mt_index(lua_State* L)
                     }
                     lua_pop(L, 1);
 
-#if BOOST_PLAT_ANDROID
+#ifdef EMILUA_DETAIL_USE_MOUNT_SYSCALLS
                     int res = syscall(SYS_mount_setattr,
                         dirfd, pathname, flags, &attr, sizeof(attr));
-#else // BOOST_PLAT_ANDROID
+#else // EMILUA_DETAIL_USE_MOUNT_SYSCALLS
                     int res = mount_setattr(
                         dirfd, pathname, flags, &attr, sizeof(attr));
-#endif // BOOST_PLAT_ANDROID
+#endif // EMILUA_DETAIL_USE_MOUNT_SYSCALLS
                     int last_error = (res == -1) ? errno : 0;
                     CHECK_LAST_ERROR(L, last_error, "mount_setattr");
                     lua_pushinteger(L, res);
