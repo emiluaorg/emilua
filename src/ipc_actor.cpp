@@ -41,6 +41,7 @@
 
 #include <sys/capability.h>
 #include <sys/prctl.h>
+#include <sys/syscall.h>
 #include <grp.h>
 #endif // BOOST_OS_LINUX
 
@@ -85,6 +86,15 @@ std::string CEREAL_SAVE_MINIMAL_FUNCTION_NAME(const Archive& ar, const path& p)
 namespace emilua {
 
 namespace fs = std::filesystem;
+
+#if BOOST_OS_LINUX && !EMILUA_CONFIG_HAVE_CLOSE_RANGE
+// No libc close_range() wrapper is available. Use the kernel interface
+// directly on Linux.
+static int close_range(unsigned int first, unsigned int last, int flags)
+{
+    return static_cast<int>(syscall(SYS_close_range, first, last, flags));
+}
+#endif // BOOST_OS_LINUX && !EMILUA_CONFIG_HAVE_CLOSE_RANGE
 
 static int inboxfd;
 static int proc_stdin;

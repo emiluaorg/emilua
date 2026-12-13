@@ -479,7 +479,12 @@ int posix_mt_index(lua_State* L)
                     if (lowfd < 0) {
                         lowfd = 0;
                     }
+#if EMILUA_CONFIG_HAVE_CLOSE_RANGE
                     (void)close_range(lowfd, UINT_MAX, /*flags=*/0);
+#else // EMILUA_CONFIG_HAVE_CLOSE_RANGE
+                    (void)syscall(
+                        SYS_close_range, lowfd, UINT_MAX, /*flags=*/0);
+#endif // EMILUA_CONFIG_HAVE_CLOSE_RANGE
                     return 0;
                 });
                 return 1;

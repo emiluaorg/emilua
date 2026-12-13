@@ -842,7 +842,13 @@ static int system_spawn_child_main(void* a)
     }
 
     unsigned int first = (args->programfd == -1) ? 11 : 12;
-    if (close_range(first, /*last=*/UINT_MAX, /*flags=*/0) == -1) {
+#if EMILUA_CONFIG_HAVE_CLOSE_RANGE
+    int close_range_ret = close_range(first, /*last=*/UINT_MAX, /*flags=*/0);
+#else // EMILUA_CONFIG_HAVE_CLOSE_RANGE
+    int close_range_ret = static_cast<int>(syscall(
+        SYS_close_range, first, /*last=*/UINT_MAX, /*flags=*/0));
+#endif // EMILUA_CONFIG_HAVE_CLOSE_RANGE
+    if (close_range_ret == -1) {
         reply.code = errno;
         write(10, &reply, sizeof(reply));
         return 1;

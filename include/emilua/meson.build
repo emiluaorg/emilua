@@ -28,6 +28,20 @@ else
 endif
 
 if meson.get_compiler('cpp').compiles('''
+    #include <unistd.h>
+
+    int main()
+    {
+        auto close_range_fn = &close_range;
+        (void)close_range_fn;
+    }
+''')
+    conf.set10('HAVE_CLOSE_RANGE', true)
+else
+    conf.set10('HAVE_CLOSE_RANGE', false)
+endif
+
+if meson.get_compiler('cpp').compiles('''
     #include <pthread.h>
     #include <csignal>
 
