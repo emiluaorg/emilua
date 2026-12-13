@@ -2155,7 +2155,8 @@ static int system_get_lowfd(lua_State* L)
     return 1;
 }
 
-#if EMILUA_CONFIG_ENABLE_PLUGINS && !BOOST_OS_MACOS
+#if EMILUA_CONFIG_ENABLE_PLUGINS && !BOOST_OS_MACOS && \
+    EMILUA_CONFIG_HAVE_DLINFO_SERINFO
 static int system_get_ld_library_directories(lua_State* L)
 {
 #if EMILUA_CONFIG_HAVE_RTLD_SET_VAR
@@ -2244,7 +2245,8 @@ static int system_get_ld_library_directories(lua_State* L)
 
     return 1;
 }
-#endif // EMILUA_CONFIG_ENABLE_PLUGINS && !BOOST_OS_MACOS
+#endif // EMILUA_CONFIG_ENABLE_PLUGINS && !BOOST_OS_MACOS &&
+       // EMILUA_CONFIG_HAVE_DLINFO_SERINFO
 
 #if !BOOST_OS_MACOS
 static int system_getresuid(lua_State* L)
@@ -3741,11 +3743,14 @@ static int system_mt_index(lua_State* L)
         EMILUA_GPERF_PAIR(
             "get_ld_library_directories",
             [](lua_State* L) -> int {
-#if BOOST_OS_UNIX && EMILUA_CONFIG_ENABLE_PLUGINS
+#if BOOST_OS_UNIX && EMILUA_CONFIG_ENABLE_PLUGINS && \
+    EMILUA_CONFIG_HAVE_DLINFO_SERINFO
                 lua_pushcfunction(L, system_get_ld_library_directories);
-#else // BOOST_OS_UNIX && EMILUA_CONFIG_ENABLE_PLUGINS
+#else // BOOST_OS_UNIX && EMILUA_CONFIG_ENABLE_PLUGINS &&
+      // EMILUA_CONFIG_HAVE_DLINFO_SERINFO
                 lua_pushcfunction(L, throw_enosys);
-#endif // BOOST_OS_UNIX && EMILUA_CONFIG_ENABLE_PLUGINS
+#endif // BOOST_OS_UNIX && EMILUA_CONFIG_ENABLE_PLUGINS &&
+       // EMILUA_CONFIG_HAVE_DLINFO_SERINFO
                 return 1;
             })
         EMILUA_GPERF_PAIR(

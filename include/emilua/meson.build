@@ -42,6 +42,20 @@ else
 endif
 
 if meson.get_compiler('cpp').compiles('''
+    #include <dlfcn.h>
+
+    int main()
+    {
+        Dl_serinfo info;
+        return dlinfo(nullptr, RTLD_DI_SERINFOSIZE, &info);
+    }
+''')
+    conf.set10('HAVE_DLINFO_SERINFO', true)
+else
+    conf.set10('HAVE_DLINFO_SERINFO', false)
+endif
+
+if meson.get_compiler('cpp').compiles('''
     #include <pthread.h>
     #include <csignal>
 
