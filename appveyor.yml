@@ -37,9 +37,51 @@ build_script:
 test_script:
   - meson test --print-errorlogs "emilua:" -C build
 
+after_test:
+  - ps: |
+      $readme = Join-Path $env:APPVEYOR_BUILD_FOLDER 'README.txt'
+      $readmeContents = @(
+          'You also need the following 4 DLLs to run this exe:'
+          ''
+          '* MSVCP140_ATOMIC_WAIT.dll'
+          '* MSVCP140.dll'
+          '* VCRUNTIME140.dll'
+          '* VCRUNTIME140_1.dll'
+          ''
+          'These DLLs are part of Microsoft''s MSVC runtime. You can install them by running'
+          'the following command if you have chocolatey:'
+          ''
+          'chocolatey install vcredist140'
+      )
+      Set-Content -LiteralPath $readme -Value $readmeContents -Encoding ASCII
+
+      $archive = Join-Path $env:APPVEYOR_BUILD_FOLDER 'emilua.zip'
+      $files = @(
+          $readme
+          (Join-Path $env:APPVEYOR_BUILD_FOLDER 'build\boost_nowide-vc145-mt-x64-1_91.dll')
+          (Join-Path $env:APPVEYOR_BUILD_FOLDER 'build\emilua.exe')
+      )
+      Compress-Archive -LiteralPath $files -DestinationPath $archive -Force -ErrorAction Stop
+
 on_finish:
   - curl -F "file=@%APPVEYOR_BUILD_FOLDER%\build\meson-logs\testlog.junit.xml" "https://ci.appveyor.com/api/testresults/junit/%APPVEYOR_JOB_ID%"
 
 artifacts:
+  - path: emilua.zip
+    name: windows
   - path: build\emilua.exe
   - path: build\boost_nowide-vc145-mt-x64-1_91.dll
+
+deploy:
+  provider: GitHub
+  repository: emiluaorg/emilua
+  auth_token: $(GITHUB_ACCESS_TOKEN)
+  tag: $(APPVEYOR_REPO_TAG_NAME)
+  release: $(APPVEYOR_REPO_TAG_NAME)
+  description: Windows binaries for $(APPVEYOR_REPO_TAG_NAME)
+  artifact: windows
+  draft: false
+  prerelease: false
+  force_update: true
+  on:
+    APPVEYOR_REPO_TAG: true
