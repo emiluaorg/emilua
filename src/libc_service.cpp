@@ -817,7 +817,7 @@ static int master_receive(lua_State* L)
 template<int ERRNOARGIDX>
 static std::errc fill_reply_buffer(
     lua_State* L, reply& reply_buffer,
-    const decltype((std::declval<master>().last_request))& last_request
+    const decltype(master::last_request)& last_request
    )
 {
     std::errc ret = std::visit(hana::overload_linearly(
