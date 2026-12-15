@@ -13,7 +13,7 @@ project(
     meson_version : '>=1.3.0',
     license : 'BSL-1.0 OR MIT',
     # Keep in sync with the version in the top-level meson.build.
-    version : '0.12.4',
+    version : '0.12.5',
 )
 
 fs = import('fs')
