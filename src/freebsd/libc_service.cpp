@@ -14,6 +14,10 @@
 
 extern "C" {
 
+// mode_t is subject to default argument promotions when passed through ...
+// (it is unsigned short on FreeBSD).
+using promoted_mode_t = decltype(+mode_t{});
+
 extern int __sys_open(const char *file, int oflag, ...);
 extern int __sys_openat(int dirfd, const char *file, int oflag, ...);
 extern int __sys_unlink(const char *file);
@@ -37,7 +41,7 @@ int open(const char *file, int oflag, ...)
     ) {
         std::va_list args;
         va_start(args, oflag);
-        mode_t mode = va_arg(args, mode_t);
+        mode_t mode = va_arg(args, promoted_mode_t);
         va_end(args);
         if (emilua::ambient_authority.open) {
             return (*emilua::ambient_authority.open)(
@@ -105,7 +109,7 @@ int openat(int dirfd, const char *file, int oflag, ...)
     ) {
         std::va_list args;
         va_start(args, oflag);
-        mode_t mode = va_arg(args, mode_t);
+        mode_t mode = va_arg(args, promoted_mode_t);
         va_end(args);
         if (emilua::ambient_authority.openat2) {
             how.mode = mode;

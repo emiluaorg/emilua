@@ -63,6 +63,9 @@ extern "C" {
     })())
 #endif // TEMP_FAILURE_RETRY
 
+// mode_t is subject to default argument promotions when passed through ...
+using promoted_mode_t = decltype(+mode_t{});
+
 namespace emilua::libc_service {
 
 using fds_type = std::array<int, EMILUA_LIBC_SERVICE_MAXIMUM_FDS_PER_MESSAGE>;
@@ -601,7 +604,7 @@ static int forward_open(
         std::va_list args;
         va_start(args, oflag);
         static_assert(sizeof(int) >= sizeof(mode_t));
-        request->intargs[1] = va_arg(args, mode_t);
+        request->intargs[1] = va_arg(args, promoted_mode_t);
         va_end(args);
     }
 
@@ -657,7 +660,7 @@ static int my_open(
         if (has_mode) {
             std::va_list args;
             va_start(args, oflag);
-            mode_t mode = va_arg(args, mode_t);
+            mode_t mode = va_arg(args, promoted_mode_t);
             va_end(args);
             return forward_open(real_open, fds, path, oflag, mode);
         } else {
@@ -712,7 +715,7 @@ static int my_open(
     if (has_mode) {
         std::va_list args;
         va_start(args, oflag);
-        mode = va_arg(args, mode_t);
+        mode = va_arg(args, promoted_mode_t);
         va_end(args);
         lua_pushinteger(L, mode);
     }
