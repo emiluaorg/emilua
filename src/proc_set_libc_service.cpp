@@ -105,10 +105,18 @@ using reply_with_metadata_ptr = pool_ptr<reply_with_metadata>;
 
 namespace {
 
+// Constructing a filter may itself call intercepted libc functions. Track the
+// construction per thread so these nested calls don't recursively construct
+// more filters.
+static thread_local unsigned lua_filter_construction_depth;
+
 struct lua_filter
 {
     lua_filter()
     {
+        ++lua_filter_construction_depth;
+        BOOST_SCOPE_EXIT_ALL(&) { --lua_filter_construction_depth; };
+
         L = luaL_newstate();
         if (!L)
             throw std::bad_alloc{};
@@ -650,7 +658,10 @@ static int my_open(
 #endif // defined(O_TMPFILE)
         false;
 
-    if (!lua_filter::filters.contains(request::OPEN)) {
+    if (
+        !lua_filter::filters.contains(request::OPEN) ||
+        lua_filter_construction_depth != 0
+    ) {
         fds_type fds;
         BOOST_SCOPE_EXIT_ALL(&) {
             for (int fd : fds) {
