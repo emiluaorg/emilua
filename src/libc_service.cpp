@@ -228,8 +228,9 @@ struct receive_op : public std::enable_shared_from_this<receive_op>
         msg.msg_iov = &iov;
         msg.msg_iovlen = 1;
 
-        alignas(cmsghdr)
-        char cmsgbuf[CMSG_SPACE(sizeof(int) * master.last_fds.size())];
+        constexpr std::size_t cmsgbuf_size = CMSG_SPACE(
+            sizeof(int) * EMILUA_LIBC_SERVICE_MAXIMUM_FDS_PER_MESSAGE);
+        alignas(cmsghdr) char cmsgbuf[cmsgbuf_size];
         msg.msg_control = cmsgbuf;
         msg.msg_controllen = sizeof(cmsgbuf);
 

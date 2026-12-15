@@ -494,7 +494,9 @@ static void receive_with_fds(reply_with_metadata& reply, thread_id id)
     msg.msg_iovlen = 1;
 
     reply.fds.fill(-1);
-    alignas(cmsghdr) char cmsgbuf[CMSG_SPACE(sizeof(int) * reply.fds.size())];
+    constexpr std::size_t cmsgbuf_size = CMSG_SPACE(
+        sizeof(int) * EMILUA_LIBC_SERVICE_MAXIMUM_FDS_PER_MESSAGE);
+    alignas(cmsghdr) char cmsgbuf[cmsgbuf_size];
     msg.msg_control = cmsgbuf;
     msg.msg_controllen = sizeof(cmsgbuf);
 
