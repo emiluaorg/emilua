@@ -266,17 +266,17 @@ void start_forker_service(int argc, char *argv[], char *envp[])
                 std::string_view view = argv[i];
                 args.s = const_cast<char*>(view.data());
                 args.n = view.size();
-                write(ipc_actor_service_pipe[1], &args, sizeof(args));
+                send(ipc_actor_service_pipe[1], &args, sizeof(args), MSG_EOR);
             }
             for (char** rawenv = envp ; *rawenv ; ++rawenv) {
                 std::string_view env{*rawenv};
                 args.s = const_cast<char*>(env.data());
                 args.n = env.size();
-                write(ipc_actor_service_pipe[1], &args, sizeof(args));
+                send(ipc_actor_service_pipe[1], &args, sizeof(args), MSG_EOR);
             }
             args.s = nullptr;
             args.n = 0;
-            write(ipc_actor_service_pipe[1], &args, sizeof(args));
+            send(ipc_actor_service_pipe[1], &args, sizeof(args), MSG_EOR);
         }
         }
     }
@@ -775,7 +775,7 @@ int main(int argc, char *argv[], char *envp[])
         std::memset(&request, 0, sizeof(request));
         request.type = ipc_actor_start_vm_request::LAST_WORDS;
 
-        int flags = MSG_NOSIGNAL;
+        int flags = MSG_NOSIGNAL | MSG_EOR;
         send(appctx.ipc_actor_service_sockfd, &request, sizeof(request), flags);
     }
 #endif // BOOST_OS_UNIX || BOOST_OS_MACOS

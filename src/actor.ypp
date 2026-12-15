@@ -174,7 +174,7 @@ struct ipc_actor_send_op
         }
 
         auto nwritten = sendmsg(sock.native_handle(), &msg,
-                                MSG_DONTWAIT | MSG_NOSIGNAL);
+                                MSG_DONTWAIT | MSG_NOSIGNAL | MSG_EOR);
         int send_errno = errno;
         if (
             nwritten == -1 &&
@@ -363,7 +363,7 @@ struct send_native_modules_cache_op
         }
 
         auto nwritten = sendmsg(sock.native_handle(), &msg,
-                                MSG_DONTWAIT | MSG_NOSIGNAL);
+                                MSG_DONTWAIT | MSG_NOSIGNAL | MSG_EOR);
         if (nwritten == -1) {
             if (errno == EAGAIN || errno == EWOULDBLOCK) {
                 do_wait();
@@ -2578,7 +2578,7 @@ static int spawn_vm(lua_State* L)
         }
 
         auto nwritten = sendmsg(vm_ctx.appctx.ipc_actor_service_sockfd,
-                                &msg, MSG_NOSIGNAL);
+                                &msg, MSG_NOSIGNAL | MSG_EOR);
         int send_errno = errno;
         close(channel[0]);
         BOOST_SCOPE_EXIT_ALL(&) {
@@ -2654,7 +2654,11 @@ static int spawn_vm(lua_State* L)
             return lua_error(L);
         }
 
-        if (send(channel[1], body.data(), body.size(), MSG_NOSIGNAL) == -1) {
+        if (
+            send(
+                channel[1], body.data(), body.size(), MSG_NOSIGNAL | MSG_EOR
+            ) == -1
+        ) {
             std::error_code ec{errno, std::system_category()};
             push(L, ec);
             return lua_error(L);
@@ -2701,7 +2705,7 @@ static int spawn_vm(lua_State* L)
             std::memcpy(
                 CMSG_DATA(cmsg), &native_modules_cache_op->box, sizeof(int));
 
-            if (sendmsg(channel[1], &msg, MSG_NOSIGNAL) == -1) {
+            if (sendmsg(channel[1], &msg, MSG_NOSIGNAL | MSG_EOR) == -1) {
                 push(L, std::error_code{errno, std::system_category()});
                 return lua_error(L);
             }
@@ -2728,7 +2732,7 @@ static int spawn_vm(lua_State* L)
                 std::memcpy(CMSG_DATA(cmsg), &lua_hook_fd, sizeof(int));
             }
 
-            if (sendmsg(channel[1], &msg, MSG_NOSIGNAL) == -1) {
+            if (sendmsg(channel[1], &msg, MSG_NOSIGNAL | MSG_EOR) == -1) {
                 std::error_code ec{errno, std::system_category()};
                 push(L, ec);
                 return lua_error(L);

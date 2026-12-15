@@ -732,7 +732,7 @@ struct send_with_fds_op : public std::enable_shared_from_this<send_with_fds_op>
         }
 
         auto nwritten = sendmsg(master.socket.native_handle(), &msg,
-                                MSG_DONTWAIT | MSG_NOSIGNAL);
+                                MSG_DONTWAIT | MSG_NOSIGNAL | MSG_EOR);
         if (nwritten == -1 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
             do_wait();
             return;
@@ -1557,7 +1557,7 @@ static int master_send(lua_State* L)
     auto cancel_slot = set_default_interrupter(L, *vm_ctx);
 
     mstr->socket.async_send(
-        asio::buffer(buf.get(), sizeof(struct reply)), /*flags=*/0,
+        asio::buffer(buf.get(), sizeof(struct reply)), MSG_EOR,
         asio::bind_cancellation_slot(cancel_slot, asio::bind_executor(
             vm_ctx->strand_using_defer(),
             [vm_ctx,current_fiber,mstr,buf](
@@ -1711,7 +1711,7 @@ static int master_use_slave_credentials(lua_State* L)
     auto cancel_slot = set_default_interrupter(L, *vm_ctx);
 
     mstr->socket.async_send(
-        asio::buffer(buf.get(), sizeof(struct reply)), /*flags=*/0,
+        asio::buffer(buf.get(), sizeof(struct reply)), MSG_EOR,
         asio::bind_cancellation_slot(cancel_slot, asio::bind_executor(
             vm_ctx->strand_using_defer(),
             [vm_ctx,current_fiber,mstr,buf](

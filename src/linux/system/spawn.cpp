@@ -155,7 +155,7 @@ struct libc_service_send_op
     {
         sock.async_send(
             asio::buffer(buffer.data(), buffer.size()),
-            /*flags=*/0,
+            MSG_EOR,
             [self=shared_from_this()](const asio_error_code&, std::size_t) {}
         );
     }

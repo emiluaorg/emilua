@@ -469,8 +469,10 @@ struct send_with_fds_op
             }
         }
 
-        auto nwritten = sendmsg(sock.socket.native_handle(), &msg,
-                                MSG_DONTWAIT | MSG_NOSIGNAL);
+        int flags = MSG_DONTWAIT | MSG_NOSIGNAL;
+        if constexpr (std::is_same_v<T, unix_seqpacket_socket>)
+            flags |= MSG_EOR;
+        auto nwritten = sendmsg(sock.socket.native_handle(), &msg, flags);
         if (nwritten == -1 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
             do_wait();
             return;

@@ -109,7 +109,7 @@ static int send_with_fd(lua_State* L)
     cmsg->cmsg_len = CMSG_LEN(sizeof(int));
     std::memcpy(CMSG_DATA(cmsg), &fd_to_send, sizeof(int));
 
-    int res = sendmsg(fd, &msg, MSG_NOSIGNAL);
+    int res = sendmsg(fd, &msg, MSG_NOSIGNAL | MSG_EOR);
     int last_error = (res == -1) ? errno : 0;
     if (last_error != 0) {
         lua_getfield(L, LUA_GLOBALSINDEX, "errexit");

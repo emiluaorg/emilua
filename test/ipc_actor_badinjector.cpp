@@ -244,7 +244,7 @@ int ipc_actor_badinjector_plugin::send_too_small(lua_State* L)
     set_as_blocking(channelfd);
 
     auto nwritten = send(channelfd, &message, sizeof(message.members[0]),
-                         MSG_NOSIGNAL);
+                         MSG_NOSIGNAL | MSG_EOR);
     if (nwritten == -1) {
         push(L, std::error_code{errno, std::system_category()});
         return lua_error(L);
@@ -261,7 +261,8 @@ int ipc_actor_badinjector_plugin::send_too_big(lua_State* L)
 
     set_as_blocking(channelfd);
 
-    auto nwritten = send(channelfd, &messages, sizeof(messages), MSG_NOSIGNAL);
+    auto nwritten =
+        send(channelfd, &messages, sizeof(messages), MSG_NOSIGNAL | MSG_EOR);
     if (nwritten == -1) {
         push(L, std::error_code{errno, std::system_category()});
         return lua_error(L);
@@ -311,7 +312,8 @@ int ipc_actor_badinjector_plugin::send_too_many_fds(lua_State* L)
     cmsg->cmsg_len = CMSG_LEN(sizeof(fds));
     std::memcpy(CMSG_DATA(cmsg), &fds, sizeof(fds));
 
-    auto nwritten = sendmsg(channelfd, &msg, MSG_NOSIGNAL);
+    auto nwritten =
+        sendmsg(channelfd, &msg, MSG_NOSIGNAL | MSG_EOR);
     if (nwritten == -1) {
         push(L, std::error_code{errno, std::system_category()});
         return lua_error(L);
@@ -332,7 +334,7 @@ int ipc_actor_badinjector_plugin::send_invalid_root(lua_State* L)
     message.members[1].as_int = EXPONENT_MASK | (MANTISSA_MASK ^ QNAN_BIT);
 
     auto nwritten = send(channelfd, &message, sizeof(message.members[0]) * 2,
-                         MSG_NOSIGNAL);
+                         MSG_NOSIGNAL | MSG_EOR);
     if (nwritten == -1) {
         push(L, std::error_code{errno, std::system_category()});
         return lua_error(L);
@@ -353,7 +355,7 @@ int ipc_actor_badinjector_plugin::send_overflow_root_str(lua_State* L)
     message.members[1].as_int = EXPONENT_MASK | ipc_actor_message::string;
 
     auto nwritten = send(channelfd, &message, sizeof(message.members[0]) * 2,
-                         MSG_NOSIGNAL);
+                         MSG_NOSIGNAL | MSG_EOR);
     if (nwritten == -1) {
         push(L, std::error_code{errno, std::system_category()});
         return lua_error(L);
@@ -375,7 +377,7 @@ int ipc_actor_badinjector_plugin::send_overflow_empty_key_str(lua_State* L)
     message.members[1].as_int = EXPONENT_MASK | ipc_actor_message::nil;
 
     auto nwritten = send(channelfd, &message, sizeof(message.members),
-                         MSG_NOSIGNAL);
+                         MSG_NOSIGNAL | MSG_EOR);
     if (nwritten == -1) {
         push(L, std::error_code{errno, std::system_category()});
         return lua_error(L);
@@ -397,7 +399,7 @@ int ipc_actor_badinjector_plugin::send_missing_root_fd(lua_State* L)
         EXPONENT_MASK | ipc_actor_message::file_descriptor;
 
     auto nwritten = send(channelfd, &message, sizeof(message.members[0]) * 2,
-                         MSG_NOSIGNAL);
+                         MSG_NOSIGNAL | MSG_EOR);
     if (nwritten == -1) {
         push(L, std::error_code{errno, std::system_category()});
         return lua_error(L);
@@ -419,7 +421,7 @@ int ipc_actor_badinjector_plugin::send_missing_root_actorfd(lua_State* L)
         EXPONENT_MASK | ipc_actor_message::actor_address;
 
     auto nwritten = send(channelfd, &message, sizeof(message.members[0]) * 2,
-                         MSG_NOSIGNAL);
+                         MSG_NOSIGNAL | MSG_EOR);
     if (nwritten == -1) {
         push(L, std::error_code{errno, std::system_category()});
         return lua_error(L);
@@ -440,7 +442,7 @@ int ipc_actor_badinjector_plugin::send_overflow_dict(lua_State* L)
     message.members[1].as_int = EXPONENT_MASK | ipc_actor_message::nil;
 
     auto nwritten = send(channelfd, &message, sizeof(message.members[0]) * 2,
-                         MSG_NOSIGNAL);
+                         MSG_NOSIGNAL | MSG_EOR);
     if (nwritten == -1) {
         push(L, std::error_code{errno, std::system_category()});
         return lua_error(L);
@@ -462,7 +464,7 @@ int ipc_actor_badinjector_plugin::send_overflow_dict2(lua_State* L)
     }
 
     auto nwritten = send(channelfd, &message, sizeof(message.members),
-                         MSG_NOSIGNAL);
+                         MSG_NOSIGNAL | MSG_EOR);
     if (nwritten == -1) {
         push(L, std::error_code{errno, std::system_category()});
         return lua_error(L);
@@ -490,7 +492,7 @@ int ipc_actor_badinjector_plugin::send_invalid_leaf(lua_State* L)
     message.strbuf[3] = 'b';
 
     auto nwritten = send(channelfd, &message, sizeof(message.members) + 4,
-                         MSG_NOSIGNAL);
+                         MSG_NOSIGNAL | MSG_EOR);
     if (nwritten == -1) {
         push(L, std::error_code{errno, std::system_category()});
         return lua_error(L);
@@ -707,7 +709,8 @@ int ipc_actor_badinjector_plugin::fuzzer_send_good(lua_State* L)
     cmsg->cmsg_len = CMSG_LEN(sizeof(int) * descriptors_size);
     std::memcpy(CMSG_DATA(cmsg), &descriptors, sizeof(int) * descriptors_size);
 
-    auto nwritten = sendmsg(channelfd, &msg, MSG_NOSIGNAL);
+    auto nwritten =
+        sendmsg(channelfd, &msg, MSG_NOSIGNAL | MSG_EOR);
     if (nwritten == -1) {
         push(L, std::error_code{errno, std::system_category()});
         return lua_error(L);
@@ -812,7 +815,8 @@ int ipc_actor_badinjector_plugin::fuzzer_send_bad(lua_State* L)
     cmsg->cmsg_len = CMSG_LEN(sizeof(int) * descriptors_size);
     std::memcpy(CMSG_DATA(cmsg), &descriptors, sizeof(int) * descriptors_size);
 
-    auto nwritten = sendmsg(channelfd, &msg, MSG_NOSIGNAL);
+    auto nwritten =
+        sendmsg(channelfd, &msg, MSG_NOSIGNAL | MSG_EOR);
     if (nwritten == -1) {
         push(L, std::error_code{errno, std::system_category()});
         return lua_error(L);

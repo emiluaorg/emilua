@@ -3938,7 +3938,8 @@ static int current_working_directory(lua_State* L)
             std::memcpy(it, &dirfd, sizeof(int));
         }
 
-        sendmsg(vm_ctx.appctx.ipc_actor_service_sockfd, &msg, MSG_NOSIGNAL);
+        sendmsg(vm_ctx.appctx.ipc_actor_service_sockfd, &msg,
+                MSG_NOSIGNAL | MSG_EOR);
         close(channel[1]);
         channel[1] = -1;
 
@@ -4081,7 +4082,8 @@ static int chroot(lua_State* L)
             std::memcpy(it, &mfd, sizeof(int));
         }
 
-        sendmsg(vm_ctx.appctx.ipc_actor_service_sockfd, &msg, MSG_NOSIGNAL);
+        sendmsg(vm_ctx.appctx.ipc_actor_service_sockfd, &msg,
+                MSG_NOSIGNAL | MSG_EOR);
         close(channel[1]);
         channel[1] = -1;
 

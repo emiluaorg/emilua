@@ -27,6 +27,21 @@ Emilua follows the advice from WireGuard developers to avoid parsing bugs by
 avoiding object serialization altogether. Sequenced-packet sockets with builtin
 framing are used so we always receive/send whole messages in one API call.
 
+Builtin framing alone doesn't imply that every send operation terminates a
+record on all systems. On Linux, each send operation on a `SOCK_SEQPACKET`
+socket forms a complete record whether or not `MSG_EOR` is specified. On
+FreeBSD, a logical record may span multiple output operations, and the sender
+must use `MSG_EOR` to terminate it. A receive operation may also return data
+already available from a record that the sender hasn't terminated yet.
+Consequently, sending internal protocol messages without `MSG_EOR` may coalesce
+them into one receive operation or expose a partial message to the receiver.
+
+Every internal protocol message must terminate its record with `MSG_EOR`. In
+particular, `write()` has no flags argument and cannot express this requirement,
+so record-oriented socket writes must use `send()` or `sendmsg()` with this
+flag. POSIX specifies `MSG_EOR` and Linux supports it for `SOCK_SEQPACKET`, so
+no platform-specific `#ifdef` is needed.
+
 There is a hard-limit (configurable at build time) on the maximum number of
 members you can send per message. This limit would need to exist anyway to avoid
 DoS from bad clients.

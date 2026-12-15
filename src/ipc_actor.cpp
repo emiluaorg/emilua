@@ -1073,7 +1073,7 @@ static int child_main(void*)
             emilua::bzero_region args;
             args.s = nullptr;
             args.n = 0;
-            write(ipc_actor_service_pipe[1], &args, sizeof(args));
+            send(ipc_actor_service_pipe[1], &args, sizeof(args), MSG_EOR);
         }
         }
     }
@@ -1372,7 +1372,7 @@ static int child_main(void*)
         std::memset(&request, 0, sizeof(request));
         request.type = ipc_actor_start_vm_request::LAST_WORDS;
 
-        int flags = MSG_NOSIGNAL;
+        int flags = MSG_NOSIGNAL | MSG_EOR;
         send(appctx.ipc_actor_service_sockfd, &request, sizeof(request), flags);
     }
 
@@ -2115,7 +2115,7 @@ int app_context::ipc_actor_service_main(int sockfd)
                 std::memcpy(CMSG_DATA(cmsg), &pidfd, sizeof(int));
             }
 
-            sendmsg(inboxfd, &msg, MSG_NOSIGNAL);
+            sendmsg(inboxfd, &msg, MSG_NOSIGNAL | MSG_EOR);
             close(inboxfd);
             if (pidfd != -1)
                 close(pidfd);

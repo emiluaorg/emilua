@@ -612,7 +612,7 @@ static int forward_open(
 
     if (
         TEMP_FAILURE_RETRY(
-            write(sockfd, request.get(), sizeof(struct request))) == -1
+            send(sockfd, request.get(), sizeof(struct request), MSG_EOR)) == -1
     ) {
         if (has_mode) {
             mode_t mode = request->intargs[1];
@@ -809,7 +809,10 @@ static int forward_openat2(
     cmsg->cmsg_len = CMSG_LEN(sizeof(int));
     std::memcpy(CMSG_DATA(cmsg), &dirfd, sizeof(int));
 
-    if (TEMP_FAILURE_RETRY(sendmsg(sockfd, &msg, MSG_NOSIGNAL)) == -1) {
+    if (
+        TEMP_FAILURE_RETRY(
+            sendmsg(sockfd, &msg, MSG_NOSIGNAL | MSG_EOR)) == -1
+    ) {
         return real_openat2(dirfd, path, how);
     }
 
@@ -1048,7 +1051,7 @@ static int forward_unlink(
 
     if (
         TEMP_FAILURE_RETRY(
-            write(sockfd, request.get(), sizeof(struct request))) == -1
+            send(sockfd, request.get(), sizeof(struct request), MSG_EOR)) == -1
     ) {
         return real_unlink(path);
     }
@@ -1182,7 +1185,7 @@ static int forward_rename(
 
     if (
         TEMP_FAILURE_RETRY(
-            write(sockfd, request.get(), sizeof(struct request))) == -1
+            send(sockfd, request.get(), sizeof(struct request), MSG_EOR)) == -1
     ) {
         return real_rename(path1, path2);
     }
@@ -1311,7 +1314,7 @@ static int forward_stat(
 
     if (
         TEMP_FAILURE_RETRY(
-            write(sockfd, request.get(), sizeof(struct request))) == -1
+            send(sockfd, request.get(), sizeof(struct request), MSG_EOR)) == -1
     ) {
         return real_stat(path, statbuf);
     }
@@ -1704,7 +1707,7 @@ static int forward_lstat(
 
     if (
         TEMP_FAILURE_RETRY(
-            write(sockfd, request.get(), sizeof(struct request))) == -1
+            send(sockfd, request.get(), sizeof(struct request), MSG_EOR)) == -1
     ) {
         return real_lstat(path, statbuf);
     }
@@ -2099,7 +2102,7 @@ static int forward_access(
 
     if (
         TEMP_FAILURE_RETRY(
-            write(sockfd, request.get(), sizeof(struct request))) == -1
+            send(sockfd, request.get(), sizeof(struct request), MSG_EOR)) == -1
     ) {
         return real_access(path, amode);
     }
@@ -2229,7 +2232,7 @@ static int forward_eaccess(
 
     if (
         TEMP_FAILURE_RETRY(
-            write(sockfd, request.get(), sizeof(struct request))) == -1
+            send(sockfd, request.get(), sizeof(struct request), MSG_EOR)) == -1
     ) {
         return real_eaccess(path, amode);
     }
@@ -2359,7 +2362,7 @@ static int forward_mkdir(
 
     if (
         TEMP_FAILURE_RETRY(
-            write(sockfd, request.get(), sizeof(struct request))) == -1
+            send(sockfd, request.get(), sizeof(struct request), MSG_EOR)) == -1
     ) {
         return real_mkdir(path, mode);
     }
@@ -2486,7 +2489,7 @@ static int forward_rmdir(
 
     if (
         TEMP_FAILURE_RETRY(
-            write(sockfd, request.get(), sizeof(struct request))) == -1
+            send(sockfd, request.get(), sizeof(struct request), MSG_EOR)) == -1
     ) {
         return real_rmdir(path);
     }
@@ -2628,7 +2631,10 @@ static int forward_connect_unix(
     cmsg->cmsg_len = CMSG_LEN(sizeof(int));
     std::memcpy(CMSG_DATA(cmsg), &s, sizeof(int));
 
-    if (TEMP_FAILURE_RETRY(sendmsg(sockfd, &msg, MSG_NOSIGNAL)) == -1) {
+    if (
+        TEMP_FAILURE_RETRY(
+            sendmsg(sockfd, &msg, MSG_NOSIGNAL | MSG_EOR)) == -1
+    ) {
         struct sockaddr_un addr;
         std::memset(&addr, 0, sizeof(addr));
         addr.sun_family = AF_UNIX;
@@ -2697,7 +2703,10 @@ static int forward_connect_inet(
     cmsg->cmsg_len = CMSG_LEN(sizeof(int));
     std::memcpy(CMSG_DATA(cmsg), &s, sizeof(int));
 
-    if (TEMP_FAILURE_RETRY(sendmsg(sockfd, &msg, MSG_NOSIGNAL)) == -1) {
+    if (
+        TEMP_FAILURE_RETRY(
+            sendmsg(sockfd, &msg, MSG_NOSIGNAL | MSG_EOR)) == -1
+    ) {
         return real_connect(
             s, reinterpret_cast<const struct sockaddr*>(addr),
             sizeof(struct sockaddr_in));
@@ -2751,7 +2760,10 @@ static int forward_connect_inet6(
     cmsg->cmsg_len = CMSG_LEN(sizeof(int));
     std::memcpy(CMSG_DATA(cmsg), &s, sizeof(int));
 
-    if (TEMP_FAILURE_RETRY(sendmsg(sockfd, &msg, MSG_NOSIGNAL)) == -1) {
+    if (
+        TEMP_FAILURE_RETRY(
+            sendmsg(sockfd, &msg, MSG_NOSIGNAL | MSG_EOR)) == -1
+    ) {
         return real_connect(
             s, reinterpret_cast<const struct sockaddr*>(addr),
             sizeof(struct sockaddr_in6));
@@ -3194,7 +3206,10 @@ static int forward_bind_unix(
     cmsg->cmsg_len = CMSG_LEN(sizeof(int));
     std::memcpy(CMSG_DATA(cmsg), &s, sizeof(int));
 
-    if (TEMP_FAILURE_RETRY(sendmsg(sockfd, &msg, MSG_NOSIGNAL)) == -1) {
+    if (
+        TEMP_FAILURE_RETRY(
+            sendmsg(sockfd, &msg, MSG_NOSIGNAL | MSG_EOR)) == -1
+    ) {
         struct sockaddr_un addr;
         std::memset(&addr, 0, sizeof(addr));
         addr.sun_family = AF_UNIX;
@@ -3261,7 +3276,10 @@ static int forward_bind_inet(
     cmsg->cmsg_len = CMSG_LEN(sizeof(int));
     std::memcpy(CMSG_DATA(cmsg), &s, sizeof(int));
 
-    if (TEMP_FAILURE_RETRY(sendmsg(sockfd, &msg, MSG_NOSIGNAL)) == -1) {
+    if (
+        TEMP_FAILURE_RETRY(
+            sendmsg(sockfd, &msg, MSG_NOSIGNAL | MSG_EOR)) == -1
+    ) {
         return real_bind(
             s, reinterpret_cast<const struct sockaddr*>(addr),
             sizeof(struct sockaddr_in));
@@ -3315,7 +3333,10 @@ static int forward_bind_inet6(
     cmsg->cmsg_len = CMSG_LEN(sizeof(int));
     std::memcpy(CMSG_DATA(cmsg), &s, sizeof(int));
 
-    if (TEMP_FAILURE_RETRY(sendmsg(sockfd, &msg, MSG_NOSIGNAL)) == -1) {
+    if (
+        TEMP_FAILURE_RETRY(
+            sendmsg(sockfd, &msg, MSG_NOSIGNAL | MSG_EOR)) == -1
+    ) {
         return real_bind(
             s, reinterpret_cast<const struct sockaddr*>(addr),
             sizeof(struct sockaddr_in6));
@@ -3773,7 +3794,7 @@ static int forward_getaddrinfo(
 
     if (
         TEMP_FAILURE_RETRY(
-            write(sockfd, request.get(), sizeof(struct request))) == -1
+            send(sockfd, request.get(), sizeof(struct request), MSG_EOR)) == -1
     ) {
         return real_getaddrinfo(node, service, hints, res);
     }

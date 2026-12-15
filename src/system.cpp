@@ -1135,7 +1135,8 @@ static int system_stdhandle_dup_from(lua_State* L)
             std::memcpy(it, handle, sizeof(int));
         }
 
-        sendmsg(vm_ctx.appctx.ipc_actor_service_sockfd, &msg, MSG_NOSIGNAL);
+        sendmsg(vm_ctx.appctx.ipc_actor_service_sockfd, &msg,
+                MSG_NOSIGNAL | MSG_EOR);
         close(channel[1]);
         channel[1] = -1;
 
@@ -1350,7 +1351,8 @@ static int system_seccomp_set_mode_filter(lua_State* L)
             std::memcpy(it, &mfd, sizeof(int));
         }
 
-        sendmsg(vm_ctx.appctx.ipc_actor_service_sockfd, &msg, MSG_NOSIGNAL);
+        sendmsg(vm_ctx.appctx.ipc_actor_service_sockfd, &msg,
+                MSG_NOSIGNAL | MSG_EOR);
         close(channel[1]);
         channel[1] = -1;
 
@@ -2083,7 +2085,8 @@ static int system_caph_limit_stdio(lua_State* L)
             std::memcpy(it, &FD, sizeof(int));
         }
 
-        sendmsg(vm_ctx.appctx.ipc_actor_service_sockfd, &msg, MSG_NOSIGNAL);
+        sendmsg(vm_ctx.appctx.ipc_actor_service_sockfd, &msg,
+                MSG_NOSIGNAL | MSG_EOR);
         close(channel[1]);
         channel[1] = -1;
 
@@ -2330,7 +2333,8 @@ static int system_setresuid(lua_State* L)
         cmsg->cmsg_len = CMSG_LEN(sizeof(int));
         std::memcpy(CMSG_DATA(cmsg), &channel[1], sizeof(int));
 
-        sendmsg(vm_ctx.appctx.ipc_actor_service_sockfd, &msg, MSG_NOSIGNAL);
+        sendmsg(vm_ctx.appctx.ipc_actor_service_sockfd, &msg,
+                MSG_NOSIGNAL | MSG_EOR);
         close(channel[1]);
         channel[1] = -1;
 
@@ -2403,7 +2407,8 @@ static int system_setresgid(lua_State* L)
         cmsg->cmsg_len = CMSG_LEN(sizeof(int));
         std::memcpy(CMSG_DATA(cmsg), &channel[1], sizeof(int));
 
-        sendmsg(vm_ctx.appctx.ipc_actor_service_sockfd, &msg, MSG_NOSIGNAL);
+        sendmsg(vm_ctx.appctx.ipc_actor_service_sockfd, &msg,
+                MSG_NOSIGNAL | MSG_EOR);
         close(channel[1]);
         channel[1] = -1;
 
@@ -2585,7 +2590,8 @@ static int system_setgroups(lua_State* L)
                 std::memcpy(it, &mfd, sizeof(int));
         }
 
-        sendmsg(vm_ctx.appctx.ipc_actor_service_sockfd, &msg, MSG_NOSIGNAL);
+        sendmsg(vm_ctx.appctx.ipc_actor_service_sockfd, &msg,
+                MSG_NOSIGNAL | MSG_EOR);
         close(channel[1]);
         channel[1] = -1;
 
@@ -2674,7 +2680,8 @@ static int set_no_new_privs(lua_State* L)
         cmsg->cmsg_len = CMSG_LEN(sizeof(int));
         std::memcpy(CMSG_DATA(cmsg), &channel[1], sizeof(int));
 
-        sendmsg(vm_ctx.appctx.ipc_actor_service_sockfd, &msg, MSG_NOSIGNAL);
+        sendmsg(vm_ctx.appctx.ipc_actor_service_sockfd, &msg,
+                MSG_NOSIGNAL | MSG_EOR);
         close(channel[1]);
         channel[1] = -1;
 
@@ -3164,7 +3171,8 @@ static int linux_capabilities_set_proc(lua_State* L)
             std::memcpy(it, &mfd, sizeof(int));
         }
 
-        sendmsg(vm_ctx.appctx.ipc_actor_service_sockfd, &msg, MSG_NOSIGNAL);
+        sendmsg(vm_ctx.appctx.ipc_actor_service_sockfd, &msg,
+                MSG_NOSIGNAL | MSG_EOR);
         close(channel[1]);
         channel[1] = -1;
 
@@ -3441,7 +3449,8 @@ static int system_cap_drop_bound(lua_State* L)
         cmsg->cmsg_len = CMSG_LEN(sizeof(int));
         std::memcpy(CMSG_DATA(cmsg), &channel[1], sizeof(int));
 
-        sendmsg(vm_ctx.appctx.ipc_actor_service_sockfd, &msg, MSG_NOSIGNAL);
+        sendmsg(vm_ctx.appctx.ipc_actor_service_sockfd, &msg,
+                MSG_NOSIGNAL | MSG_EOR);
         close(channel[1]);
         channel[1] = -1;
 
@@ -3538,7 +3547,8 @@ static int system_cap_set_ambient(lua_State* L)
         cmsg->cmsg_len = CMSG_LEN(sizeof(int));
         std::memcpy(CMSG_DATA(cmsg), &channel[1], sizeof(int));
 
-        sendmsg(vm_ctx.appctx.ipc_actor_service_sockfd, &msg, MSG_NOSIGNAL);
+        sendmsg(vm_ctx.appctx.ipc_actor_service_sockfd, &msg,
+                MSG_NOSIGNAL | MSG_EOR);
         close(channel[1]);
         channel[1] = -1;
 
@@ -3604,7 +3614,8 @@ static int system_cap_reset_ambient(lua_State* L)
         cmsg->cmsg_len = CMSG_LEN(sizeof(int));
         std::memcpy(CMSG_DATA(cmsg), &channel[1], sizeof(int));
 
-        sendmsg(vm_ctx.appctx.ipc_actor_service_sockfd, &msg, MSG_NOSIGNAL);
+        sendmsg(vm_ctx.appctx.ipc_actor_service_sockfd, &msg,
+                MSG_NOSIGNAL | MSG_EOR);
         close(channel[1]);
         channel[1] = -1;
 
@@ -3679,7 +3690,8 @@ static int system_cap_set_secbits(lua_State* L)
         cmsg->cmsg_len = CMSG_LEN(sizeof(int));
         std::memcpy(CMSG_DATA(cmsg), &channel[1], sizeof(int));
 
-        sendmsg(vm_ctx.appctx.ipc_actor_service_sockfd, &msg, MSG_NOSIGNAL);
+        sendmsg(vm_ctx.appctx.ipc_actor_service_sockfd, &msg,
+                MSG_NOSIGNAL | MSG_EOR);
         close(channel[1]);
         channel[1] = -1;
 
