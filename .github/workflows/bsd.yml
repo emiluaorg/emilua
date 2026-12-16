@@ -1,0 +1,77 @@
+name: emilua CI for BSD
+
+on:
+  push:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  checks: write
+
+concurrency:
+  group: bsd-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  bsd:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: freebsd, version: '15.1' }
+    name: ${{ matrix.os }} ${{ matrix.version }}
+    steps:
+      - uses: actions/checkout@v7
+      - name: Start ${{ matrix.os }} ${{ matrix.version }} VM
+        uses: cross-platform-actions/action@v1.8.0
+        with:
+          operating_system: ${{ matrix.os }}
+          version: ${{ matrix.version }}
+      - name: Build and test
+        shell: cpa.sh {0}
+        run: |
+          set -e
+
+          sudo pkg install -y \
+            bash \
+            boost-libs \
+            cereal \
+            coreutils \
+            gawk \
+            gperf \
+            libfmt \
+            luajit \
+            meson \
+            ncurses \
+            ninja \
+            openssl \
+            pkgconf \
+            re2c \
+            serd \
+            sord
+
+          meson setup build \
+            --buildtype=debugoptimized \
+            -Denable_manpages=false \
+            -Denable_tests=true
+          meson compile -C build
+
+          # cpa.sh runs the step script with `set -e` and skips the
+          # vm-to-runner sync when the step fails. Always exit successfully
+          # here and record test failures in a marker file; both the JUnit
+          # report and the marker are synced back and evaluated by the
+          # following steps on the host.
+          meson test -C build --no-rebuild --print-errorlogs || touch .ci-tests-failed
+      - name: Report test results
+        uses: dorny/test-reporter@v3
+        if: ${{ !cancelled() && hashFiles('build/meson-logs/testlog.junit.xml') != '' }}
+        with:
+          name: ${{ matrix.os }} ${{ matrix.version }} tests
+          path: build/meson-logs/testlog.junit.xml
+          reporter: java-junit
+          fail-on-error: false
+      - name: Fail job if tests failed
+        if: ${{ !cancelled() }}
+        run: test ! -f .ci-tests-failed
