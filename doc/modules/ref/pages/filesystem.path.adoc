@@ -15,7 +15,7 @@ operating system.
 
 Methods from this class are purely computational and never trigger any
 syscall. They only operate on the in-memory representation of a path. They do
-not perform any operation on the filesytem. They do not initiate any I/O
+not perform any operation on the filesystem. They do not initiate any I/O
 request.
 
 Paths are immutable. Any operation on a path will return a new path with the

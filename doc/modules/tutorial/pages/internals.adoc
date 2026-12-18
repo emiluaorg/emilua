@@ -134,7 +134,7 @@ Besides the common practices to create custom objects through userdata, Emilua
 * Assume `lua_setmetatable()` is an indivisible operation for userdata (i.e. if
   it fails, it doesn't set a metatable nor any `__gc` metamethod). This
   assumption is important to simplify object management by getting away with all
-  pre-initialization tricks teached on Roberto's manuals and associated
+  pre-initialization tricks taught on Roberto's manuals and associated
   complexities.
 * Assume `lua_setmetatable()` reports errors through exceptions (i.e. it always
   returns `1`). This is a superset of the previous point and it is _guaranteed_

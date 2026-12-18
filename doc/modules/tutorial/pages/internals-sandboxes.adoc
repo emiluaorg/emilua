@@ -261,7 +261,7 @@ The only work left for us to do is pretty much to just orchestrate the internal
 concurrency architecture of the runtime (e.g. watch out for blocking
 reads). Given that we want to abort reads when all the copies of the sending end
 are destroyed, we don't keep any copy to the sending end in our own
-process. Everytime we need to send our address over, we create a new pair of
+process. Every time we need to send our address over, we create a new pair of
 sockets to send the newly created sending end over. `inbox` will unify the
 receipt of messages coming from any of these sockets. You can think of each
 newly created socket as a new capability. If one capability is revoked, others
