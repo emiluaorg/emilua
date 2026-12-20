@@ -738,10 +738,30 @@ External connectivity is a separate policy choice:
 
 == Build the root filesystem in a mount namespace
 
-A new mount namespace begins with a copy of the caller's mount table. Copying
-the table does not necessarily stop mount events from propagating through shared
-mounts. Before constructing the container's root, we recursively make the
-existing mount tree private:
+A new mount namespace begins with a copy of the caller's mount table, not an
+empty one. It also inherits mounts stacked at the same mount point. Imagine a
+host whose boot process left a populated initramfs below the real root at `/`.
+A process with sufficient privilege over the copied mount namespace could
+successively remove the covering mounts:
+
+[source,lua]
+----
+-- Illustration only: each call removes the topmost mount covering `/`.
+C.umount2('/', C.MNT_DETACH)
+C.umount2('/', C.MNT_DETACH)
+-- Continue until the populated initramfs underneath is exposed.
+----
+
+The number of unmounts would depend on the mount stack, and kernel restrictions
+can prevent them. The important point is that covering a filesystem does not
+remove it. Neither creating the mount namespace nor calling `chroot()` would
+empty this inherited state: `chroot()` only changes the process's root for
+pathname resolution. We need to construct a mount namespace in which the old
+root and its submounts are no longer attached.
+
+The copied mount table can also propagate mount events through shared mounts.
+Before constructing the container's root, we recursively make the existing mount
+tree private:
 
 [source,lua]
 ----
@@ -753,16 +773,14 @@ change to the whole existing tree, including submounts. Omitting `MS_REC` would
 only change `/` itself.
 
 We can now give the guest a fresh root filesystem. The complete example performs
-this sequence in `init.script`:
+these preparation steps in `init.script`:
 
-. Mount a tmpfs on `/mnt` with `nosuid` and `nodev` behavior.
+. Mount a tmpfs on `/mnt` with `nosuid` and `nodev` behavior. This mount will
+  become the new root.
 . Create `/mnt/proc` and mount a new procfs there with `nosuid`, `nodev`, and
   `noexec` behavior. Because this procfs is mounted after the PID namespace is
   created, it shows the PID namespace's view.
 . Create a writable `/mnt/tmp` with the sticky bit, as on a normal `/tmp`.
-. Create the directory that will hold the old root.
-. Change to `/mnt`, call `pivot_root()`, then `chroot()` to the new root.
-. Detach the old root mount.
 
 The UID/GID barrier from the user-namespace step must complete before the tmpfs
 and directories are created. Otherwise creation can fail with `EOVERFLOW`
@@ -772,6 +790,32 @@ more than one synchronization point.
 We use `C.umask(0)` while constructing known directory modes, then restore
 `022` before the guest module starts. Otherwise every later guest creation would
 inherit the unusually permissive construction umask.
+
+=== Replace the root mount
+
+After preparing the tmpfs, create a temporary location for the old root, pivot,
+and detach the old mount tree:
+
+[source,lua]
+----
+C.mkdir('/mnt/oldroot', mode(7, 0, 0))
+C.pivot_root('/mnt', '/mnt/oldroot')
+C.chdir('/')
+C.umount2('/oldroot', C.MNT_DETACH)
+----
+
+`pivot_root()` requires `/mnt` to be a mount point, which our tmpfs already
+satisfies, and requires the old root's destination to be underneath the new
+root. Before the pivot, `/mnt` and `/mnt/oldroot` name the new root and that
+destination. Afterward, they are `/` and `/oldroot`. The pivot also moves the
+process root to the tmpfs, so no `chroot()` follows.
+
+The final lazy unmount detaches the old root and all mounts below it from the
+namespace. They immediately become unavailable to new pathname lookups;
+outstanding references can delay final cleanup. See
+https://man7.org/linux/man-pages/man2/pivot_root.2.html[`pivot_root(2)`] and
+https://man7.org/linux/man-pages/man2/umount.2.html[`umount2(2)`] for the
+system-call rules.
 
 === Supply the guest module through the source cache
 
@@ -805,6 +849,7 @@ local unix = require 'unix'
 local ip = require 'ip'
 
 local guest_code = [[
+    local fs = require 'filesystem'
     local inbox = require 'inbox'
     local ip = require 'ip'
     local system = require 'system'
@@ -813,7 +858,9 @@ local guest_code = [[
     ch:send{
         hostname = ip.host_name(),
         pid = system.getpid(),
-        uid = ({system.getresuid()})[2]
+        uid = ({system.getresuid()})[2],
+        proc_visible = fs.exists(fs.path.new('/proc')),
+        host_etc_visible = fs.exists(fs.path.new('/etc'))
     }
 ]]
 
@@ -846,12 +893,11 @@ local init_script = [[
         bit.bor(C.MS_NOSUID, C.MS_NODEV, C.MS_NOEXEC))
     C.mkdir('/mnt/tmp', bit.bor(mode(7, 7, 7), C.S_ISVTX))
 
-    -- Pivot to the new root and detach the old one.
-    C.mkdir('/mnt/mnt', mode(7, 5, 5))
-    C.chdir('/mnt')
-    C.pivot_root('.', '/mnt/mnt')
-    C.chroot('.')
-    C.umount2('/mnt', C.MNT_DETACH)
+    -- Make the tmpfs the root mount and detach the whole old mount tree.
+    C.mkdir('/mnt/oldroot', mode(7, 0, 0))
+    C.pivot_root('/mnt', '/mnt/oldroot')
+    C.chdir('/')
+    C.umount2('/oldroot', C.MNT_DETACH)
 
     -- Sync point #2. Wait for loopback setup before starting the guest module.
     C.read(arg, 1)
@@ -930,6 +976,8 @@ local result = inbox:receive()
 print('guest hostname:', result.hostname)
 print('guest PID:', result.pid)
 print('guest UID:', result.uid)
+print('guest /proc visible:', result.proc_visible)
+print('guest /etc visible:', result.host_etc_visible)
 print('host after:', ip.host_name())
 ----
 
@@ -942,13 +990,20 @@ host before: host.example
 guest hostname: mycoolhostname
 guest PID: 2
 guest UID: 0
+guest /proc visible: true
+guest /etc visible: false
 host after: host.example
 ----
 
-The hostnames and host UID will match your machine; the guest values should
-match the output above. The guest has an isolated UTS, PID, IPC, network, mount,
-and user namespace, a fresh procfs and tmpfs root, loopback networking, and empty
-permitted, effective, and inheritable capability sets when its module starts.
+The hostnames and host UID will match your machine; the other values should
+match the output above. Notice the two filesystem checks: the new procfs is
+visible at `/proc`, while `/etc` from the old host root is not visible. The
+guest's `/` is the tmpfs containing only the `/proc`, `/tmp`, and now-empty
+`/oldroot` entries that we created.
+
+The guest has an isolated UTS, PID, IPC, network, mount, and user namespace, a
+fresh procfs and tmpfs root, loopback networking, and empty permitted,
+effective, and inheritable capability sets when its module starts.
 
 `C.cap_set_proc('=')` clears those three capability sets; it does not clear the
 capability bounding set. This is not, by itself, a complete sandbox or a
