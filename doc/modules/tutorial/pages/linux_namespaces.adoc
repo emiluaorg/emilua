@@ -82,6 +82,10 @@ slirp4netns avoids that host-side configuration when `/dev/net/tun` is accessibl
 launcher already runs as a privileged service.
 |The system policy permits unprivileged user namespaces and the user accepts the
 kernel attack surface exposed by them.
+
+|Prominent example
+|Docker
+|Podman
 |===
 
 A user namespace does not make the real host root. Conversely, a launcher should
@@ -549,13 +553,13 @@ code. Emilua separates those roles by forking after `init.script` finishes:
 
 [source,text]
 ----
-Before init.script finishes         After init.script finishes
+Before init.script finishes    After init.script finishes
 
-Emilua supervisor                   Emilua supervisor
-└─ Emilua runtime — PID 1           └─ Emilua runtime — PID 1
-   [runs init.script]                  [forwards signals and reaps]
-                                      └─ Emilua runtime — PID 2
-                                         [runs the guest module]
+Emilua supervisor              Emilua supervisor
+└─ Emilua runtime — PID 1      └─ Emilua runtime — PID 1
+   [runs init.script]             [forwards signals and reaps]
+                                  └─ Emilua runtime — PID 2
+                                     [runs the guest module]
 ----
 
 The same PID 1 process runs `init.script` before this fork. Afterward, PID 1
