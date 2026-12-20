@@ -129,14 +129,15 @@ JSON object.
 @startuml
 hide footbox
 
-participant our_service
 participant acpid
+participant other_source
+participant our_service
 participant socket
 
 acpid --> our_service : event 1001
 our_service --> socket : json(event 1001)
 
-[--> our_service : event 3001
+other_source --> our_service : event 3001
 our_service --> socket : json(event 3001)
 @enduml
 ....
@@ -146,34 +147,35 @@ can happen on the web when you're orchestrating microservices and dumping
 information on a WebSocket channel. Now, back to our example, if a short write
 happens, you might end up in the following state:
 
-[plantuml, corrupt_stream_on_composed_short_reads]
+[plantuml, corrupt_stream_on_composed_short_writes]
 ....
 @startuml
 hide footbox
 
-participant writer1
-participant writer2
-participant write_all
+participant "fiber A" as A
+participant "write_all(A)" as WA
+participant "fiber B" as B
+participant "write_all(B)" as WB
 participant stream
 
-writer1 -> write_all : stream, buf1
-activate write_all
-write_all -> stream : write_some(buf1)
+A -> WA : stream, M1
+activate WA
+WA -> stream : write_some(M1)
 
-writer2 -> write_all : stream, buf2
-activate write_all
-write_all -> stream : write_some(buf2)
+B -> WB : stream, M2
+activate WB
+WB -> stream : write_some(M2)
 
-stream --> write_all : buf1/N1
-write_all -> stream : write_some(buf1:sub(N1))
+stream --> WA : N1 < size(M1)
+WA -> stream : write_some(M1:sub(1 + N1))
 
-stream --> write_all : buf2/OK
-write_all --> writer2 : buf2/OK
-deactivate write_all
+stream --> WB : M2 complete
+WB --> B : return
+deactivate WB
 
-stream --> write_all : buf1:sub(N1)/OK
-write_all --> writer1 : buf1/OK
-deactivate write_all
+stream --> WA : M1 remainder complete
+WA --> A : return
+deactivate WA
 @enduml
 ....
 
