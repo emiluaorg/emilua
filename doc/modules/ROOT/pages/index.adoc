@@ -2,52 +2,6 @@
 
 :_:
 
-[ditaa, emilua_overview]
-....
-  +-----+  +-----+   +-----+
-  | Lua |  | Lua |   | Lua |
-  |  VM |  |  VM |   |  VM |
-  +--+--+  +--+--+   +--+--+
-     |        |         |
-     +------+ |  +------+
-            | |  |
-          +-+-+--+-+
-          |        |
-     +----+ Emilua +--+-----+
-     |    |        |  |     |
-     |    +--+--+--+  |     |
-     |       |  |     |     |
-     |       |  | +---+---+ |
-     |       |  | | async | |
-+----+----+  |  | |   IO  | |
-| threads |  |  | +-------+ |
-+---------+  |  |           |
-             |  |    +------+-+
-             |  |    | fibers |
-       +-----+  |    +--------+
-       |        |
-  +----+----+   +----+
-  | sandbox |        |
-  +----+----+   +----+----+
-       |        | process |
-   +---+----+   +----+----+
-   | Emilua |        |
-   +---+----+   +----+---+
-       |        | Emilua |
-    +--+--+     +-+--+-+-+
-    | Lua |       |  | |
-    |  VM |     +-+  | +-+
-    +-----+     |    |   |
-             +--+--+ | +-+---+
-             | Lua | | | Lua |
-             |  VM | | |  VM |
-             +-----+ | +-----+
-                     |
-                +----+----+
-                | threads |
-                +---------+
-....
-
 Emilua is an execution engine. As a runtime for your Lua programs, it'll
 orchestrate concurrent systems by providing proper primitives you can build
 upon.
