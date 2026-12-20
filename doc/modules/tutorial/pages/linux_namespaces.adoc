@@ -117,9 +117,9 @@ for _, gid in ipairs(system.getgroups()) do
 end
 print('supplementary groups:', table.concat(groups, ','))
 
-local procselfnspath = fs.path.new('/proc/self/ns')
+local procnspath = fs.path.new('/proc/self/ns')
 for _, name in ipairs{'user', 'uts', 'pid'} do
-    print(name .. ':', fs.read_symlink(procselfnspath / name))
+    print(name .. ':', fs.read_symlink(procnspath / name))
 end
 ----
 
