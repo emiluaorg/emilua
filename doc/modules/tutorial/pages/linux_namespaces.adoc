@@ -906,9 +906,22 @@ local init_script = [[
     C.setdomainname('mycooldomainname')
     C.umask(mode(0, 2, 2))
 
-    -- Do not gain new privileges through a later exec, and clear the
-    -- process capability sets before starting the guest module.
-    set_no_new_privs()
+    -- Empty the bounding set while CAP_SETPCAP is still effective.
+    local all_capabilities = [[
+        CAP_CHOWN CAP_DAC_OVERRIDE CAP_DAC_READ_SEARCH CAP_FOWNER CAP_FSETID
+        CAP_KILL CAP_SETGID CAP_SETUID CAP_SETPCAP CAP_LINUX_IMMUTABLE
+        CAP_NET_BIND_SERVICE CAP_NET_BROADCAST CAP_NET_ADMIN CAP_NET_RAW
+        CAP_IPC_LOCK CAP_IPC_OWNER CAP_SYS_MODULE CAP_SYS_RAWIO CAP_SYS_CHROOT
+        CAP_SYS_PTRACE CAP_SYS_PACCT CAP_SYS_ADMIN CAP_SYS_BOOT CAP_SYS_NICE
+        CAP_SYS_RESOURCE CAP_SYS_TIME CAP_SYS_TTY_CONFIG CAP_MKNOD CAP_LEASE
+        CAP_AUDIT_WRITE CAP_AUDIT_CONTROL CAP_SETFCAP CAP_MAC_OVERRIDE
+        CAP_MAC_ADMIN CAP_SYSLOG CAP_WAKE_ALARM CAP_BLOCK_SUSPEND CAP_AUDIT_READ
+        CAP_PERFMON CAP_BPF CAP_CHECKPOINT_RESTORE
+    ]]
+    for name in all_capabilities:gmatch('%S+') do
+        C.cap_drop_bound(name)
+    end
+
     C.cap_set_proc('=')
 ]]
 
@@ -1002,14 +1015,8 @@ guest's `/` is the tmpfs containing only the `/proc`, `/tmp`, and now-empty
 `/oldroot` entries that we created.
 
 The guest has an isolated UTS, PID, IPC, network, mount, and user namespace, a
-fresh procfs and tmpfs root, loopback networking, and empty permitted,
-effective, and inheritable capability sets when its module starts.
-
-`C.cap_set_proc('=')` clears those three capability sets; it does not clear the
-capability bounding set. This is not, by itself, a complete sandbox or a
-replacement for dropping other process rights. The `set_no_new_privs()` call
-prevents a later exec from acquiring new privileges; production code should apply
-the remaining restrictions appropriate to its workload.
+fresh procfs and tmpfs root, loopback networking, and empty ambient, permitted,
+effective, inheritable, and bounding capability sets when its module starts.
 
 == Where to go next
 
