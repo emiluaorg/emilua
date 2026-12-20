@@ -30,7 +30,7 @@ abstractions that work across a broad range of platforms.
 
 == Fibers
 
-[ditaa, emilua_simple]
+[ditaa, emilua_fibers]
 ....
 +---------+
 | fiber 1 |
@@ -56,7 +56,7 @@ Nystrom' two colors problem].].
 
 == Sandboxes
 
-[ditaa, emilua_simple]
+[ditaa, emilua_sandboxes]
 ....
 +---------------------+ +------------+
 | limited system view | | supervisor |
