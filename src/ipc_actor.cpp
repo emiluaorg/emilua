@@ -780,7 +780,12 @@ static int child_main(void*)
         // the supervisor process writes in the same fd so we can only shutdown
         // it upon reaching the sync point which happens to be the receipt of
         // the first message
-        if (shutdown(inboxfd, SHUT_WR) == -1)
+        //
+        // If the spawning VM already closed its end of the channel by the time
+        // we get here, FreeBSD returns ENOTCONN from shutdown() (Linux returns
+        // success in the same situation). The peer being gone makes the
+        // shutdown() purpose (signal EOF) moot, so proceed anyway.
+        if (shutdown(inboxfd, SHUT_WR) == -1 && errno != ENOTCONN)
             return 1;
 
         buffer.resize(nread);

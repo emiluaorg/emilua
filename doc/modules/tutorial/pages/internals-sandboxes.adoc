@@ -257,6 +257,13 @@ never ever send the reading end to any container (we only make copies of the
 sending end). The kernel will take care of any tricky reference counting
 necessary (and ``SIGKILL``ing PID1 will make sure no unwanted end survives).
 
+Do mind that error handling around these `shutdown()` calls must tolerate
+`ENOTCONN`. If the peer already closed its end of the socket, FreeBSD fails
+`shutdown()` with `ENOTCONN` (Linux returns success in the same situation).
+Once the peer is gone, the error carries no useful information, and unguarded
+error handling around `shutdown()` will turn this benign race into spurious
+failures on FreeBSD.
+
 The only work left for us to do is pretty much to just orchestrate the internal
 concurrency architecture of the runtime (e.g. watch out for blocking
 reads). Given that we want to abort reads when all the copies of the sending end
