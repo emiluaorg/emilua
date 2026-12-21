@@ -894,10 +894,9 @@ local init_script = [[
     C.mkdir('/mnt/tmp', bit.bor(mode(7, 7, 7), C.S_ISVTX))
 
     -- Make the tmpfs the root mount and detach the whole old mount tree.
-    C.mkdir('/mnt/oldroot', mode(7, 0, 0))
-    C.pivot_root('/mnt', '/mnt/oldroot')
-    C.chdir('/')
-    C.umount2('/oldroot', C.MNT_DETACH)
+    C.chdir('/mnt')
+    C.pivot_root('.', '.')
+    C.umount2('.', C.MNT_DETACH)
 
     -- Sync point #2. Wait for loopback setup before starting the guest module.
     C.read(arg, 1)
