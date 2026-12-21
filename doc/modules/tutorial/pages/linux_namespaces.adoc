@@ -829,6 +829,127 @@ cache under `app.lua`. Emilua resolves the entry point from this cache after the
 root filesystem changes. The remaining final barrier only needs to wait for
 loopback configuration.
 
+=== The guest never execs from its new root
+
+Every step so far shares one property that this tutorial never had to call
+out: the Emilua runtime never executes a program (e.g. from the guest's root
+filesystem) to drive its actor subsystem machinery.
+
+The whole lifecycle uses one process image:
+
+[plantuml, emilua_guest_single_process_image]
+....
+@startuml
+hide footbox
+participant "host shell" as H
+participant "Emilua runtime PID 1" as P1
+participant "Emilua runtime PID 2" as P2
+
+H->P1: spawn_vm():\nclone into the new namespaces
+note over P1
+no exec - image 1 already loaded
+from the host (emilua binary,
+Lua runtime, libc)
+end note
+P1->P1: run init.script:\nmount tmpfs, pivot_root(),\numount the old root
+note over P1
+the root is now an EMPTY tmpfs,
+yet the same process image 1
+keeps running
+end note
+P1->P2: fork
+note over P1, P2: no exec
+P2->P2: run the guest module\n(from source_tree_cache)
+note over P2
+still image 1 -
+no file is loaded from the new root
+end note
+@enduml
+....
+
+The subprocess actor created by `spawn_vm()` runs `init.script` followed by
+the guest module in the same process that entered the new namespaces, as the
+user-namespace exercise already observed. There is no `execve()` on a pathname
+inside the new root. The runtime executable and its libraries were opened by
+the host before the mount namespace changed, and the guest module comes from
+`source_tree_cache`, not from a file in the root. The complete example below
+therefore keeps working when its tmpfs root contains no executables at
+all—no shell, no dynamic loader, nothing for a `system.spawn()` issued from
+the guest to resolve against.
+
+Most tools for interactively exploring namespaces follow a different model. A
+bubblewrap command line such as `bwrap --ro-bind rootfs / ... /bin/sh`
+illustrates it: the helper creates the namespaces, bind-mounts the target root
+over `/`, and then `exec`s the remainder of the command line, resolving the
+program inside the target root. Each process from that point on is a new image
+loaded from the rootfs:
+
+[plantuml, exec_model_new_image_per_exec]
+....
+@startuml
+hide footbox
+participant "host shell" as H
+participant "bwrap helper" as B
+participant "/bin/sh" as S
+participant "gcc" as G
+participant "make" as M
+
+H->B: exec bwrap
+note over B
+image 1 from the host
+(the bwrap binary itself)
+end note
+B->B: create the namespaces,\nbind-mount rootfs at /, chroot
+B->S: exec /bin/sh
+note over S
+image 2 loaded FROM THE ROOTFS -
+ELF interpreter and libc included;
+attacker-chosen code if the
+image is untrusted
+end note
+S->G: exec gcc
+note over G: image 3 from the rootfs
+S->M: exec make
+note over M: image 4 from the rootfs
+@enduml
+....
+
+The rootfs image is therefore not just data for the container—it is where
+every process image comes from. With an untrusted or hostile rootfs image,
+the entrypoint is attacker-chosen code running with exactly the UID mappings,
+capabilities, and mounts the launcher just arranged. Tutorials written for
+this model spend real effort on precautions: they carry a static busybox from
+the host and bind it to a fixed path, point `PATH` at host directories, avoid
+invoking programs that exist only in the image, and order bind mounts so the
+toolbox stays reachable.
+
+Most namespace material on the internet assumes the exec model, and its
+safety patterns compensate for that model. When you read such a tutorial,
+translate its operations into the model from this tutorial and drop the
+precautions that address a problem Emilua does not have:
+
+* A setup command to run “inside the container” becomes a `C.*` call in
+  `init.script` when it needs the new namespaces' credentials or mounts, or a
+  `system.spawn()` of a host program with `setns_*` descriptors as the `ip`
+  helper did. Host helpers are not resolved through the guest root, so they
+  keep working even while the rootfs is an untrusted image.
+* A workload to start “inside the container” becomes Lua code in the guest
+  module. It executes in the Emilua runtime and needs no binary from the
+  rootfs.
+* A bind mount whose only job is to smuggle a host toolbox into the guest can
+  be dropped: there is no exec step that could pick up a binary from the
+  image.
+* If you genuinely want something executed from the image—a shell, a package
+  manager, an existing server binary—you have to place it in the rootfs
+  yourself. At that point the image's entrypoint is again code you chose to
+  run at guest startup, with the same trust considerations as the exec model.
+
+This is why the helpers seen so far (`ip`, `newuidmap`, `newgidmap`) are host
+programs, and why the completed container can do its job without the rootfs
+contributing a single instruction to the guest. The trust question moves from
+“inspect every file an exec could reach inside the image” to “decide which
+code the launcher itself runs”.
+
 == Run the complete container
 
 The following program combines all of the steps. It uses the direct one-ID
