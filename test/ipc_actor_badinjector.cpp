@@ -6,8 +6,10 @@
 
 #include <boost/archive/iterators/base64_from_binary.hpp>
 #include <boost/archive/iterators/transform_width.hpp>
+#include <boost/lexical_cast.hpp>
 
 #include <random>
+#include <string>
 
 #include <sys/socket.h>
 
@@ -557,16 +559,43 @@ std::map<
 
 int ipc_actor_badinjector_plugin::fuzzer_seed(lua_State* L)
 {
+    using result_type = decltype(prng)::result_type;
+
+    if (lua_type(L, 1) == LUA_TSTRING) {
+        // The seed travels as a decimal string: converting it through
+        // lua_Number (a double) anywhere in Lua would silently truncate
+        // its low bits and derail the replayed PRNG sequence.
+        auto str = tostringview(L, 1);
+        if (!str.empty() && str.front() == '-') {
+            // Stream extraction would silently wrap a negative value into
+            // unsigned range; seeds are unsigned.
+            push(L, std::errc::invalid_argument, "arg", 1);
+            return lua_error(L);
+        }
+        try {
+            prng.seed(boost::lexical_cast<result_type>(std::string(str)));
+        } catch (const boost::bad_lexical_cast&) {
+            push(L, std::errc::invalid_argument, "arg", 1);
+            return lua_error(L);
+        }
+        return 0;
+    }
     if (lua_type(L, 1) == LUA_TNUMBER) {
+        // Legacy numeric path. Lossy for magnitudes beyond lua_Number
+        // precision; prefer the string form.
         prng.seed(lua_tointeger(L, 1));
         return 0;
     }
 
     std::random_device rd;
-    auto seed =
-        std::uniform_int_distribution<decltype(prng)::result_type>{}(rd);
+    auto seed = std::uniform_int_distribution<result_type>{}(rd);
     prng.seed(seed);
-    lua_pushinteger(L, seed);
+    // Format the seed in C++ as well: Lua's format()/string.format("%d")
+    // and the concatenation operator all route the value through a double
+    // for magnitudes beyond 2^53, printing a rounded seed that no longer
+    // replays the run.
+    auto str = std::to_string(seed);
+    lua_pushlstring(L, str.data(), str.size());
     return 1;
 }
 
