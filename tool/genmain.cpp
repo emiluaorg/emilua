@@ -60,7 +60,7 @@ do
         system.exit(1)
     end
     if #arguments == 3 then
-        output = fs.path.new(arguments[2]):to_generic()
+        output = fs.path.new(arguments[2])
         depfile = fs.path.new(arguments[3])
     end
 end
@@ -93,7 +93,7 @@ if depfile then
     end
 
     table.sort(source_files)
-    local contents = {escape_makefile_path(output), ':'}
+    local contents = {escape_makefile_path(output:to_generic()), ':'}
     for _, path in ipairs(source_files) do
         table.insert(contents, ' ')
         table.insert(contents, escape_makefile_path(path))
@@ -102,7 +102,14 @@ if depfile then
     bio.write_file(depfile, table.concat(contents))
 end
 
-stream.write_all(system.out, byte_span.append(
+local output_io = system.out
+if output then
+    local fd = fs.open(
+        output, {'write_only', 'create', 'truncate'}, fs.mode(6, 6, 6))
+    output_io = pipe.write_stream.new(fd)
+end
+
+stream.write_all(output_io, byte_span.append(
     '#include <cstddef>\n' ..
     '#include <cstring>\n' ..
     '#include <emilua/state.hpp>\n' ..
@@ -116,6 +123,10 @@ stream.write_all(system.out, byte_span.append(
 do
     local pi, po = pipe.pair()
     pi = pi:release()
+    local gperf_stdout = 'share'
+    if output then
+        gperf_stdout = output_io:release()
+    end
     local p = system.spawn{
         program = 'gperf',
         arguments = {
@@ -123,10 +134,13 @@ do
             '--struct-type', '--initializer-suffix=, {}',
         },
         environment = system.environment,
-        stdout = 'share',
+        stdout = gperf_stdout,
         stderr = 'share',
         stdin = pi,
     }
+    if output then
+        output_io:assign(gperf_stdout)
+    end
     pi:close()
     stream.write_all(
         po, 'struct word { const char* name; std::string_view action; };\n%%\n')
@@ -143,7 +157,7 @@ do
     end
 end
 
-stream.write_all(system.out, byte_span.append(
+stream.write_all(output_io, byte_span.append(
     '} // namespace\n' ..
 
     'namespace emilua {\n' ..
@@ -186,6 +200,9 @@ stream.write_all(system.out, byte_span.append(
     '    return emilua::main::main(argc, argv, envp);\n' ..
     '}\n'
 ))
+if output then
+    output_io:close()
+end
             )lua";
     } else {
         return std::nullopt;
