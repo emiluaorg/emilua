@@ -813,8 +813,8 @@ process root to the tmpfs, so no `chroot()` follows.
 The final lazy unmount detaches the old root and all mounts below it from the
 namespace. They immediately become unavailable to new pathname lookups;
 outstanding references can delay final cleanup. See
-https://man7.org/linux/man-pages/man2/pivot_root.2.html[`pivot_root(2)`] and
-https://man7.org/linux/man-pages/man2/umount.2.html[`umount2(2)`] for the
+https://www.mankier.com/2/pivot_root[`pivot_root(2)`] and
+https://www.mankier.com/2/umount2[`umount2(2)`] for the
 system-call rules.
 
 === Supply the guest module through the source cache
@@ -1034,7 +1034,7 @@ For the underlying rules and more general namespace experiments, continue with:
 * https://lwn.net/Articles/580893/[Network namespaces]
 * https://lwn.net/Articles/689856/[Mount namespaces and shared subtrees] and
   https://lwn.net/Articles/690679/[mount propagation and unbindable mounts]
-* https://man7.org/linux/man-pages/man7/user_namespaces.7.html[`user_namespaces(7)`]
+* https://www.mankier.com/7/user_namespaces[`user_namespaces(7)`]
   and the other Linux namespace manual pages
 
 === Build a security boundary
@@ -1050,7 +1050,7 @@ Then study the following areas. They address different problems, so none of them
 replaces all of the others:
 
 * *Capabilities and privilege transitions.* Read
-  https://man7.org/linux/man-pages/man7/capabilities.7.html[`capabilities(7)`]
+  https://www.mankier.com/7/capabilities[`capabilities(7)`]
   and the rules for `execve()`, file capabilities, securebits, and
   `no_new_privs`. The tutorial empties every capability set before starting the
   guest. A general-purpose runtime instead has to choose which capabilities its
@@ -1110,7 +1110,7 @@ replaces all of the others:
   guest from creating or opening a device node elsewhere. Learn how the cgroup
   v1 devices controller and cgroup v2 `BPF_CGROUP_DEVICE` programs enforce
   default-deny allowlists for device creation (`mknod`), reads, and writes.
-  https://man7.org/linux/man-pages/man7/cgroups.7.html[`cgroups(7)`] introduces
+  https://www.mankier.com/7/cgroups[`cgroups(7)`] introduces
   both versions. Grant only the devices required by the workload, and treat each
   additional device as an explicit delegation of host privilege.
 
