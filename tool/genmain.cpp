@@ -88,6 +88,12 @@ for entry in fs.recursive_directory_iterator(input) do
     ::continue::
 end
 
+if not source_tree['/dev/null/NUL/app/init.lua'] then
+    stream.write_all(system.err, format(
+        '{:?} does not contain init.lua\n', tostring(input)))
+    system.exit(1)
+end
+
 table.sort(module_names)
 
 if depfile then
