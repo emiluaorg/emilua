@@ -67,6 +67,7 @@ end
 
 local source_tree = {}
 local source_files = {}
+local module_names = {}
 
 for entry in fs.recursive_directory_iterator(input) do
     local k = entry.path
@@ -80,10 +81,14 @@ for entry in fs.recursive_directory_iterator(input) do
 
     table.insert(source_files, k:to_generic())
     k = fs.path.from_generic('/dev/null/NUL/app') / k:lexically_relative(input)
-    source_tree[k:to_generic()] = format('{:?}', tostring(v))
+    k = k:to_generic()
+    table.insert(module_names, k)
+    source_tree[k] = format('{:?}', tostring(v))
 
     ::continue::
 end
+
+table.sort(module_names)
 
 if depfile then
     local function escape_makefile_path(path)
@@ -144,9 +149,9 @@ do
     pi:close()
     stream.write_all(
         po, 'struct word { const char* name; std::string_view action; };\n%%\n')
-    for k, v in pairs(source_tree) do
+    for _, k in ipairs(module_names) do
         stream.write_all(po, byte_span.append(
-            k, ', ', v, '\n'
+            k, ', ', source_tree[k], '\n'
         ))
     end
     stream.write_all(po, '%%\n')
