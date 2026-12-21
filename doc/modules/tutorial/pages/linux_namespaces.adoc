@@ -880,7 +880,7 @@ the guest to resolve against.
 Most tools for interactively exploring namespaces follow a different model. A
 bubblewrap command line such as `bwrap --ro-bind rootfs / ... /bin/sh`
 illustrates it: the helper creates the namespaces, bind-mounts the target root
-over `/`, and then `exec`s the remainder of the command line, resolving the
+over `/`, and then ``exec``s the remainder of the command line, resolving the
 program inside the target root. Each process from that point on is a new image
 loaded from the rootfs:
 
