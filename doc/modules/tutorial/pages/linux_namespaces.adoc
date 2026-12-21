@@ -1037,3 +1037,152 @@ For the underlying rules and more general namespace experiments, continue with:
   https://lwn.net/Articles/690679/[mount propagation and unbindable mounts]
 * https://man7.org/linux/man-pages/man7/user_namespaces.7.html[`user_namespaces(7)`]
   and the other Linux namespace manual pages
+
+=== Build a security boundary
+
+The complete example demonstrates namespace setup, not a boundary that you should
+use unchanged for hostile workloads. Start by writing down your threat model. In
+particular, decide whether guest code is malicious, whether guest UID 0 maps to
+host UID 0, which host resources the workload needs, and whether it must be able
+to run nested containers. Docker's defaults are useful case studies, but its
+threat model and compatibility requirements need not be yours.
+
+Then study the following areas. They address different problems, so none of them
+replaces all of the others:
+
+* *Capabilities and privilege transitions.* Read
+  https://man7.org/linux/man-pages/man7/capabilities.7.html[`capabilities(7)`]
+  and the rules for `execve()`, file capabilities, securebits, and
+  `no_new_privs`. The tutorial empties every capability set before starting the
+  guest. A general-purpose runtime instead has to choose which capabilities its
+  setup code and its workload need, and ensure that privileges dropped during
+  setup cannot silently return on execution or through another namespace. UID 0
+  alone does not describe a process's privilege.
+
+* *Executing guest programs without unsafe path lookups.* LWN's
+  https://lwn.net/Articles/781013/[analysis of CVE-2019-5736] shows how procfs
+  magic links, re-execution through a script interpreter, and
+  attacker-controlled shared libraries combined in a container breakout. Use
+  this safe pattern: open the executable once relative to a trusted descriptor
+  for the guest root, using `openat2()` with `RESOLVE_IN_ROOT` and
+  `RESOLVE_NO_MAGICLINKS`, and then execute that exact descriptor with
+  `fexecve()` rather than resolving another pathname. `RESOLVE_IN_ROOT` confines
+  absolute paths, absolute symbolic links, and `..` to the guest root.
+  `RESOLVE_NO_MAGICLINKS` explicitly rejects objects such as `/proc/self/exe`
+  and `/proc/self/fd/N`; do not rely on another resolution flag's current side
+  effects for this restriction, and do not turn the descriptor back into a
+  procfs path for execution. In an Emilua launcher, use
+  xref:ref:file_descriptor.adoc[`file_descriptor:openat()`] with `"read_only"`,
+  `"resolve_in_root"`, and `"resolve_no_magiclinks"` to obtain the executable
+  descriptor, and pass it to `init.script` through
+  xref:ref:spawn_vm.adoc[`subprocess.init.arg`] or the existing `SCM_RIGHTS`
+  channel. Then call xref:ref:init.script.adoc[`C.fexecve()`] from
+  `init.script`. This final `exec()` replaces Emilua's process image rather than
+  spawning another process. Establish the guest filesystem context first.
+  Shebang interpreters
+  and dynamic loaders selected by ELF `PT_INTERP`, such as glibc's `ld.so`,
+  still cause further path lookups. Their interpreters and libraries must also
+  come from the confined guest environment, not from the launcher's host
+  context.
+
+* *Seccomp and system-call filtering.* Namespaces and capability sets do not
+  remove the system-call entry points that remain available to a process. A
+  seccomp policy reduces this kernel attack surface and can, for example, leave
+  `init_module()`, `finit_module()`, and `delete_module()` unavailable to guest
+  root. This gives you a barrier independent of `CAP_SYS_MODULE`. Study the
+  https://www.kernel.org/doc/html/latest/userspace-api/seccomp_filter.html[kernel's
+  seccomp filter documentation], `no_new_privs`, filter inheritance, default
+  actions, architecture and x32 handling, and the limits of argument filtering.
+  In particular, classic BPF filters cannot safely dereference a pathname
+  pointer passed to a system call. Compare
+  https://github.com/moby/moby/blob/v27.4.1/profiles/seccomp/default.json[Docker's
+  v27.4.1 default profile] with your workload rather than copying it blindly.
+  Emilua exposes the primitives through
+  xref:ref:system.set_no_new_privs.adoc[`system.set_no_new_privs()`] and
+  xref:ref:system.seccomp_set_mode_filter.adoc[`system.seccomp_set_mode_filter()`];
+  choosing and testing the policy remains the launcher's responsibility.
+  https://blog.emilua.org/2025/01/12/software-sandboxing-basics/[Software
+  sandboxing: The basics] discusses these trade-offs and several pitfalls in
+  more detail.
+
+* *Device access through cgroups.* A device node is not just another file: its
+  type and major/minor numbers select a kernel driver. Hiding entries from a
+  container's `/dev` therefore does not by itself stop a sufficiently privileged
+  guest from creating or opening a device node elsewhere. Learn how the cgroup
+  v1 devices controller and cgroup v2 `BPF_CGROUP_DEVICE` programs enforce
+  default-deny allowlists for device creation (`mknod`), reads, and writes.
+  https://man7.org/linux/man-pages/man7/cgroups.7.html[`cgroups(7)`] introduces
+  both versions. Grant only the devices required by the workload, and treat each
+  additional device as an explicit delegation of host privilege.
+
+* *Resource accounting and limits.* A PID namespace does not stop a fork bomb,
+  and a new root filesystem does not stop memory, CPU, or I/O exhaustion. Study
+  the https://docs.kernel.org/admin-guide/cgroup-v2.html[cgroup v2 documentation]
+  and its `cpu`, `memory`, `io`, and `pids` controllers. A production launcher
+  must place all container processes under the intended hierarchy before running
+  untrusted code, enforce limits that descendants cannot relax, and clean up the
+  hierarchy afterward. Rootless operation also requires understanding cgroup
+  delegation and which manager owns the hierarchy. A cgroup namespace changes
+  what the guest can see; it does not itself impose a limit. Per-process
+  `rlimit` settings complement cgroups, but do not replace limits on the
+  container as a whole.
+
+* *Mandatory access control, especially AppArmor.* Procfs, sysfs, and other
+  kernel-facing filesystems expose more than ordinary application data, and not
+  every object they contain is safely isolated by the namespaces created here.
+  An LSM policy can restrict file access, mounts, `ptrace`, and other operations
+  even when UID and capability checks would allow them. Study the
+  https://gitlab.com/apparmor/apparmor/-/wikis/Documentation[AppArmor profile
+  language] and
+  https://github.com/moby/moby/blob/v27.4.1/profiles/apparmor/template.go[Docker's
+  v27.4.1 AppArmor template] as a concrete example. Notice its restrictions on
+  mounts and on selected paths under `/proc` and `/sys`. Also learn how OCI
+  runtimes use masked paths, read-only paths, and read-only or selectively
+  mounted virtual filesystems; these mechanisms complement an AppArmor or
+  SELinux policy rather than making it unnecessary. Installing host policy is
+  normally a host-administrator or privileged-launcher concern, not something a
+  rootless guest can arrange for itself.
+
+* *Creation of nested user namespaces.* Dropping capabilities in the current
+  user namespace does not help if guest code can create another user namespace
+  and receive a fresh set of capabilities there. That ability also exposes
+  kernel interfaces which were originally reachable only by privileged users.
+  If your threat model does not require nested containers, study seccomp or LSM
+  rules that reject `CLONE_NEWUSER`, and the per-user, per-user-namespace limits
+  under https://docs.kernel.org/admin-guide/sysctl/user.html[`/proc/sys/user`].
+  In particular, `/proc/sys/user/max_user_namespaces` is not merely a host-wide
+  convenience knob. Its recursive accounting enables Bubblewrap's
+  https://github.com/containers/bubblewrap/blob/main/bwrap.xml[`--disable-userns`]
+  technique: set the limit to 1 and then enter one final nested user namespace
+  which cannot raise the limit in its outer namespace. Do not copy a host-wide
+  `echo 0` without considering the rootless containers and application sandboxes
+  that this would disable. Read
+  https://lwn.net/Articles/673597/[Controlling access to user namespaces] for
+  the security trade-offs. These restrictions reduce exposure to kernel bugs;
+  they do not fix the bugs or replace kernel updates.
+
+=== Study complete runtimes and images
+
+Use the Open Container Initiative specifications as a checklist for the remaining
+work:
+
+* The https://github.com/opencontainers/runtime-spec/blob/main/spec.md[OCI
+  Runtime Specification] defines the container configuration and lifecycle. Its
+  https://github.com/opencontainers/runtime-spec/blob/main/config-linux.md[Linux
+  configuration] connects namespaces to devices, cgroups, capabilities, seccomp,
+  LSM labels, sysctls, and masked or read-only paths. Compare these requirements
+  with the setup and tests in established runtimes such as `runc` and `crun`.
+* The https://github.com/opencontainers/image-spec/blob/main/spec.md[OCI Image
+  Format Specification] and
+  https://github.com/opencontainers/distribution-spec/blob/main/spec.md[OCI
+  Distribution Specification] are the starting points if your tool must pull,
+  verify, store, and unpack images rather than receive an already prepared root
+  filesystem.
+
+These references reveal further subjects that a complete implementation cannot
+ignore: safe archive extraction (including links, device nodes, ownership,
+extended attributes, and file capabilities), layer and whiteout handling,
+root-filesystem storage, networking, standard I/O and terminals, `exec`,
+signals, hooks, state reporting, and failure cleanup. Learn each one in terms of
+your threat model, and test the result with hostile guest code rather than only
+with a cooperative demo.
