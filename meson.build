@@ -146,7 +146,8 @@ endforeach
 # Target overrides for cpp_link_args are only honoured since Meson 1.13.0.
 # https://github.com/mesonbuild/meson/issues/14101
 build_preload_libc = (
-    not fully_static_build or meson.version().version_compare('>=1.13.0')
+    get_option('enable_preload_libc') and
+    (not fully_static_build or meson.version().version_compare('>=1.13.0'))
 )
 
 luabcxxd_link_args = []
