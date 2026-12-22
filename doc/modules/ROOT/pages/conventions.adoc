@@ -65,7 +65,7 @@ null: unspecified
 |===
 |Type |Syntax| Example
 
-|Union type |`TYPE_1 \| TYPE_2` |`file_descriptor \| file.stream`
+|Union type |`TYPE_1 {vbar} TYPE_2` |`file_descriptor {vbar} file.stream`
 |Array |`VALUE_TYPE[]` |`string[]`
 |Dictionary |`{ [KEY_TYPE]: VALUE_TYPE }` |`{ [string]: number }`
 |===
@@ -165,11 +165,9 @@ Brace expansion as in BASH may appear in section titles to denote the functions
 that are similar and documented together. However the full name for each
 function will still appear at the start of the body for these sections.
 
-:_: {example-caption}
-:example-caption:
+[discrete]
+=== `this_fiber.{disable,restore}_cancellation()`
 
-.`this_fiber.{disable,restore}_cancellation()`
-====
 [source,lua]
 ----
 this_fiber.disable_cancellation()
@@ -177,10 +175,6 @@ this_fiber.restore_cancellation()
 ----
 
 Check the fiber cancellation tutorial to see what it does.
-====
-
-:example-caption: {_}
-:_:
 
 === Named parameters
 
