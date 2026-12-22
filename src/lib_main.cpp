@@ -32,16 +32,6 @@
 #include <asio/version.hpp>
 #endif // EMILUA_CONFIG_USE_STANDALONE_ASIO
 
-#if EMILUA_CONFIG_ENABLE_COLOR
-#include <cstdlib>
-#include <cstdio>
-
-extern "C" {
-#include <curses.h>
-#include <term.h>
-} // extern "C"
-#endif // EMILUA_CONFIG_ENABLE_COLOR
-
 #if BOOST_OS_UNIX || BOOST_OS_MACOS
 #include <emilua/actor.hpp>
 #include <sys/wait.h>
@@ -50,6 +40,18 @@ extern "C" {
 #if BOOST_OS_UNIX
 #include <sys/eventfd.h>
 #endif // BOOST_OS_UNIX
+
+#if EMILUA_CONFIG_ENABLE_COLOR
+#include <cstdlib>
+#include <cstdio>
+
+extern "C" {
+#include <curses.h>
+// Keep last: term.h defines macros (e.g. key_next) that clash with
+// identifiers in Boost headers.
+#include <term.h>
+} // extern "C"
+#endif // EMILUA_CONFIG_ENABLE_COLOR
 
 namespace hana = boost::hana;
 namespace fs = std::filesystem;
