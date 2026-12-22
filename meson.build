@@ -955,6 +955,7 @@ if get_option('enable_tests')
             'actor28',
             'actor30',
             'actor31',
+            'actor_stress1',
         ],
         'byte_span' : [
             # new(), __len(), capacity
@@ -1125,6 +1126,9 @@ if get_option('enable_tests')
                 'ipc_actor_1_56',
                 'ipc_actor_1_57',
                 'ipc_actor_1_58',
+            ],
+            'ipc_actor_stress' : [
+                'ipc_actor_stress1',
             ],
             'ipc_actor3' : [
                 # module path resolution
