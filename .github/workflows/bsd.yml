@@ -63,7 +63,38 @@ jobs:
           # here and record test failures in a marker file; both the JUnit
           # report and the marker are synced back and evaluated by the
           # following steps on the host.
-          meson test -C build --no-rebuild --print-errorlogs || touch .ci-tests-failed
+          #
+          # Skip the saturation tests (ipc_actor_fuzzer1, ipc_actor_fuzzer2,
+          # actor_stress1, ipc_actor_stress1). FreeBSD and DragonFly BSD
+          # implement AF_UNIX+SOCK_SEQPACKET on top of the stream machinery
+          # (no PR_ATOMIC): a record that doesn't fit in the peer's currently
+          # available receive-buffer space is handed out by recvmsg() in
+          # pieces, and only the final piece carries MSG_EOR. The inbox
+          # service treats a message observed without MSG_EOR as a protocol
+          # violation and revokes the channel -- with multiple mutually
+          # distrusting writers holding copies of the same socket end, a
+          # non-atomically received message cannot be told apart from a
+          # corrupted stream (a short-written record from a non-blocking
+          # sender, a writer that crashed mid-send, or a malicious writer),
+          # so the runtime fails closed instead of reassembling
+          # attacker-controlled state.
+          #
+          # These four tests deliberately saturate the channel with
+          # maximal-size messages, so on the BSDs they keep catching records
+          # mid-enqueue and getting their channels revoked. That is the
+          # intended behavior under pressure, not a bug, and the tests fail
+          # accordingly. Linux delivers whole records atomically and never
+          # reports MSG_EOR on receive, so the same tests keep running and
+          # passing in the Linux CI.
+          #
+          # Re-enable these here once FreeBSD feature work (e.g. extended
+          # APIs) recovers the availability.
+          meson test -C build --no-rebuild --print-errorlogs \
+              --exclude ipc_actor_fuzzer1 \
+              --exclude ipc_actor_fuzzer2 \
+              --exclude actor_stress1 \
+              --exclude ipc_actor_stress1 \
+              || touch .ci-tests-failed
       - name: Report test results
         uses: dorny/test-reporter@v3
         if: ${{ !cancelled() && hashFiles('build/meson-logs/testlog.junit.xml') != '' }}
