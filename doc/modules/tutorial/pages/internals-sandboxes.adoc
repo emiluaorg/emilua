@@ -25,7 +25,8 @@ Emilua team can fix it.
 
 Emilua follows the advice from WireGuard developers to avoid parsing bugs by
 avoiding object serialization altogether. Sequenced-packet sockets with builtin
-framing are used so we always receive/send whole messages in one API call.
+framing are used so we always receive/send whole messages in one API call
+(except on FreeBSD, but see below).
 
 Builtin framing alone doesn't imply that every send operation terminates a
 record on all systems. On Linux, each send operation on a `SOCK_SEQPACKET`
@@ -41,6 +42,15 @@ particular, `write()` has no flags argument and cannot express this requirement,
 so record-oriented socket writes must use `send()` or `sendmsg()` with this
 flag. POSIX specifies `MSG_EOR` and Linux supports it for `SOCK_SEQPACKET`, so
 no platform-specific `#ifdef` is needed.
+
+The converse applies to receivers: on FreeBSD a record may require multiple
+`recvmsg()` calls even when the receive buffer can hold it whole, and only the
+final piece carries `MSG_EOR`. Since multiple mutually distrusting writers can
+hold copies of the same socket end, a message observed without `MSG_EOR` cannot
+be distinguished from a corrupted stream (e.g. a short-written or abandoned
+record), so the channel is revoked rather than reassembled. Linux always
+delivers whole records (writes are atomic) and never reports `MSG_EOR` on
+receive.
 
 There is a hard-limit (configurable at build time) on the maximum number of
 members you can send per message. This limit would need to exist anyway to avoid

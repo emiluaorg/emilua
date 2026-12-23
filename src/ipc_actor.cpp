@@ -195,7 +195,8 @@ void ipc_actor_inbox_op::on_wait(const asio_error_code& ec)
     }
 
     auto recv_fiber = vm_ctx->inbox.recv_fiber;
-    if (ec) {
+
+    auto kill_service = [&]() {
         vm_ctx->pending_operations.erase(
             vm_ctx->pending_operations.iterator_to(*service));
         delete service;
@@ -209,6 +210,10 @@ void ipc_actor_inbox_op::on_wait(const asio_error_code& ec)
                         vm_context::options::arguments,
                         hana::make_tuple(errc::no_senders))));
         }
+    };
+
+    if (ec) {
+        kill_service();
         return;
     }
 
@@ -234,19 +239,7 @@ void ipc_actor_inbox_op::on_wait(const asio_error_code& ec)
             return;
         }
 
-        vm_ctx->pending_operations.erase(
-            vm_ctx->pending_operations.iterator_to(*service));
-        delete service;
-        if (--vm_ctx->inbox.nsenders == 0 && recv_fiber) {
-            vm_ctx->inbox.recv_fiber = nullptr;
-            vm_ctx->inbox.work_guard.reset();
-            vm_ctx->fiber_resume(
-                recv_fiber,
-                hana::make_set(
-                    hana::make_pair(
-                        vm_context::options::arguments,
-                        hana::make_tuple(errc::no_senders))));
-        }
+        kill_service();
         return;
     }
 
@@ -277,23 +270,34 @@ void ipc_actor_inbox_op::on_wait(const asio_error_code& ec)
         }
     }
 
-    if (
-        nread < static_cast<ssize_t>(sizeof(message.members[0]) * 2) ||
-        (msg.msg_flags & (MSG_TRUNC | MSG_CTRUNC))
-    ) {
-        vm_ctx->pending_operations.erase(
-            vm_ctx->pending_operations.iterator_to(*service));
-        delete service;
-        if (--vm_ctx->inbox.nsenders == 0 && recv_fiber) {
-            vm_ctx->inbox.recv_fiber = nullptr;
-            vm_ctx->inbox.work_guard.reset();
-            vm_ctx->fiber_resume(
-                recv_fiber,
-                hana::make_set(
-                    hana::make_pair(
-                        vm_context::options::arguments,
-                        hana::make_tuple(errc::no_senders))));
-        }
+    // We can't check for `nread<minimum-msg-size` instead of `nread==0` eagerly
+    // because messages might fragment (MSG_EOR behavior) on some systems
+    // (e.g. FreeBSD).
+    if (nread == 0 || (msg.msg_flags & (MSG_TRUNC | MSG_CTRUNC))) {
+        kill_service();
+        return;
+    }
+
+#if BOOST_OS_BSD_FREE || BOOST_OS_BSD_DRAGONFLY
+    // FreeBSD delivers SOCK_SEQPACKET records non-atomically: a record that
+    // doesn't fit in the currently available receive-buffer space is handed out
+    // in pieces, and only the final piece carries MSG_EOR. Since multiple
+    // mutually distrusting writers can hold copies of the same socket end, a
+    // message observed without MSG_EOR cannot be told apart from a corrupted
+    // stream (a short-written record from a non-blocking sender, a writer that
+    // crashed mid-send, or a malicious writer), so the channel is revoked
+    // instead of reassembling state that a bad actor controls. Writers must
+    // size messages to fit the available buffer space, or accept channel
+    // revocation under pressure. Linux always delivers whole records and never
+    // reports MSG_EOR on receive, hence the ifdef gate.
+    if ((msg.msg_flags & MSG_EOR) == 0) {
+        kill_service();
+        return;
+    }
+#endif // BOOST_OS_BSD_FREE || BOOST_OS_BSD_DRAGONFLY
+
+    if (nread < static_cast<ssize_t>(sizeof(message.members[0]) * 2)) {
+        kill_service();
         return;
     }
     service->running = false;
