@@ -43,10 +43,24 @@ We need:
 Save the complete examples with a `.lua` suffix and run them as
 `emilua FILE.lua`. The UTS and PID namespace exercises use a launcher running as
 root in the initial user namespace. We will remove that requirement when we add
-a user namespace. Do not run the examples on a host where changing namespaces or
-mounts without first checking the code would be unacceptable.
+a user namespace.
 
+[id=choose-the-privilege-model]
 === Choose the privilege model
+
+Rootless launchers depend on unprivileged user namespaces, and allowing them is
+a security-policy decision for the host, not for your program. A process inside
+a user namespace can pass capability checks that an unprivileged user on the
+host cannot pass, over resources owned by that namespace — such as
+`CAP_NET_ADMIN` over a network namespace it creates. Before user namespaces,
+privilege on the host kept unprivileged users away from large, complex kernel
+code paths written without protection layers against unprivileged callers. Bugs
+in kernel code exposed through namespace-local capabilities can affect the whole
+host rather than just your container. Mapping only your own UID and keeping
+capabilities out of the parent namespace prevent you from claiming another
+user's identity; they do not remove this exposure. This trade-off is why some
+distributions and LSM policies https://lwn.net/Articles/673597/[restrict
+unprivileged user namespaces] despite the sandboxing benefits.
 
 Linux supports both host-privileged and rootless container launchers. These
 models are not interchangeable:
@@ -80,19 +94,25 @@ slirp4netns avoids that host-side configuration when `/dev/net/tun` is accessibl
 |When is it appropriate?
 |The host administrator does not permit unprivileged user namespaces, or the
 launcher already runs as a privileged service.
-|The system policy permits unprivileged user namespaces and the user accepts the
-kernel attack surface exposed by them.
+|The system policy permits unprivileged user namespaces and accepts exposing
+that kernel attack surface to local users.
 
 |Prominent example
 |Docker
 |Podman
 |===
 
-A user namespace does not make the real host root. Conversely, a launcher should
-not silently enable unprivileged user namespaces or replace its security policy
-with a setuid fallback. If namespace creation fails with `EPERM`, check the
-kernel configuration and the distribution's user-namespace and LSM policy. Use
-the host-privileged path when that is the policy selected by the administrator.
+A user namespace does not make you root on the host. That distinction becomes
+critical when a launcher itself runs with host privileges: it must not
+inadvertently give unprivileged users access to namespaces that the host forbids
+them from creating directly. This happens when a setuid-root installation, a
+permissive service socket, or an overly broad API lets callers get namespaces
+created with the launcher's credentials rather than their own (cf. confused
+deputy).
+
+If namespace creation fails with `EPERM`, check the kernel configuration and the
+distribution's user-namespace and LSM policy. Use the host-privileged path when
+that is the policy selected by the administrator.
 
 TIP: https://lwn.net/Articles/531114/#series_index[Michael Kerrisk's namespaces
 series] provides the background for the order used in this tutorial: the API and
@@ -255,13 +275,16 @@ PID 1 is not just another process. Emilua's built-in PID 1:
 * forwards selected signals to its child;
 * reaps orphaned and zombie processes;
 * exits with the child's exit status; and
-* causes the kernel to terminate the rest of the namespace if PID 1 dies.
+* relies on kernel to terminate the rest of the namespace when PID 1 (hence
+  itself) dies.
 
-Sending `SIGKILL` to PID 1 from an ancestor PID namespace therefore tears down
-the whole PID namespace, including descendant PID namespaces. Emilua also sends
-`SIGKILL` to namespace-based subprocess actors when the actor that spawned them
-exits. Use the returned channel's process-control methods when finer control is
-needed.
+The last two items work together: when the guest at PID 2 exits, Emilua's PID 1
+exits with its status, and the kernel then terminates any descendants still
+running in the namespace. Sending `SIGKILL` to PID 1 from an ancestor PID
+namespace therefore tears down the whole PID namespace, including descendant PID
+namespaces. Emilua's own subprocess supervision also sends `SIGKILL` to
+namespace-based subprocess actors when the actor that spawned them exits. Use
+the returned channel's process-control methods when finer control is needed.
 
 [TIP]
 .The controlling terminal
@@ -313,7 +336,7 @@ local init_script = [[
     send_with_fd(arg, '.', gidmap)
 
     -- Wait until both one-time mappings have been written.
-    C.read(arg, 1)
+    assert(C.read(arg, 1) == '.', 'mapping barrier broken')
 
     C.sethostname('rootless-guest')
 ]]
@@ -375,6 +398,20 @@ the host UID remains unprivileged. A user namespace permits different user and
 group IDs inside and outside the namespace. Its capabilities apply inside the
 new namespace, not in the parent namespace.
 
+NOTE: Keeping those capabilities inside the namespace limits what they act on,
+not which kernel code they reach. Changing a hostname is harmless in itself, but
+notice what just happened: a process whose host UID is still 1000 passed a
+privileged kernel check. Before user namespaces, privilege on the host kept
+unprivileged users out of large, complex subsystems such as network and
+packet-filter configuration. Code in those subsystems was written and extended
+on the assumption that callers were already privileged, without internal
+protection layers designed for unprivileged input. User namespaces let
+namespace-local capabilities pass that outer gate and reach those code paths.
+Maintainers have since spent years fixing bugs and hardening those paths.
+Hardening reduces bugs in that code, but it does not confine their effects to
+your namespace. The target object belongs to your namespace; the kernel code
+executing the request is shared with the entire host.
+
 A new user namespace starts with no mappings between its IDs and the parent's
 IDs. Before the guest module starts, this program maps the caller's effective
 UID and GID to ID 0 in the guest. For the host UID 1000 shown above, the program
@@ -398,8 +435,13 @@ second field changes to match them. The guest sees itself as UID/GID 0, while
 the kernel still associates its actions with your unprivileged IDs on the host.
 
 When `newns_user` is combined with `newns_uts`, Linux creates the user namespace
-first. The child therefore has the capabilities needed to change the hostname in
-the new UTS namespace.
+first. That order matters because each non-user namespace has an owning user
+namespace, and privileged operations on its resources require capabilities in
+that user namespace. The new UTS namespace therefore belongs to the new user
+namespace, so the guest's capabilities there authorize `sethostname()` while the
+host UID remains unprivileged. Capabilities flow downward between user
+namespaces, never upward: they govern what the new user namespace owns, not what
+a parent user namespace owns.
 
 === Why “parent” has more than one meaning
 
@@ -470,17 +512,21 @@ the child writes `deny` to `/proc/self/setgroups` before the parent writes
 Recording the child PID and writing `/proc/CHILD_PID/uid_map` looks much simpler
 than passing descriptors. However, a PID is only a temporary name. The child
 could exit before the write, and the kernel could later give that number to an
-unrelated process. Since user-namespace setup already requires synchronization,
-we should not add another lifecycle assumption to it.
+unrelated process.
 
-Our design therefore combines two safeguards that address different parts of the
-problem:
+Passing open descriptors removes the numeric PID lookup. The child opens
+`/proc/self/uid_map` and `/proc/self/gid_map` itself, and the host actor receives
+those exact open files through `SCM_RIGHTS`. It never looks up a numeric PID, so
+PID reuse cannot redirect the write to another process.
 
-. The child waits at a barrier, so the intended process cannot exit while the
-  host actor is still expected to install the maps.
-. The child opens `/proc/self/uid_map` and `/proc/self/gid_map` itself. The host
-  actor receives those exact open files through `SCM_RIGHTS`; it never looks up a
-  numeric PID. PID reuse cannot redirect the write to another process.
+The barrier serves a different purpose: it keeps `init.script` and the guest
+module from running until both maps are installed. ``C.read``'s return value
+must be checked too. If the host actor dies (hence `shost` gets closed), the
+child's `read()` does not fail: it returns 0 (EOF), so `C.read()` returns an
+empty string without triggering `errexit`.  Checking `C.read(arg, 1) == '.'`
+verifies that the expected release byte arrived, not just EOF, and turns EOF
+into a failed `assert()`. Emilua skips the guest module when `init.script` fails
+with a Lua error, so the child never continues with unwritten mappings.
 
 If the child fails, its socket endpoint closes. Because the host actor closed its
 own copy of `sguest` immediately after `spawn_vm()`, only the child owned that
@@ -506,26 +552,43 @@ by the socket, not a claim that one side is always running while the other is
 suspended. Each `'.'` message carrying a descriptor also has a one-byte payload
 so that descriptor receipt can be handled uniformly.
 
-[source,text]
-----
-Host actor — shost                     Child init.script — sguest
-     |                                         |
-     | create socket pair and request spawn    |
-     | close sguest                            |
-     |                                         | open uid_map
-     | <--------- '.' + uid_map descriptor ----|
-     | write and close UID map                 | write setgroups = deny
-     |                                         | open gid_map
-     | <--------- '.' + gid_map descriptor ----|
-     | write and close GID map                 | wait in C.read(arg, 1)
-     |---------------- release byte ---------->|
-     | close shost                             | mapping barrier completes
-     |                                         | sethostname()
-     |                                         | finish init.script
-     |                                         | start cached guest module
-     |------------ actor channel message ----->|
-     | <----------- hostname and guest UID ----|
-----
+[plantuml, rootless_id_mapping_exchange]
+....
+@startuml
+hide footbox
+participant "Host actor"
+
+"Host actor" -> "Host actor": create socket pair\n(shost and sguest)
+create participant "Namespace subprocess"
+"Host actor" -> "Namespace subprocess": spawn_vm (via supervisor)\n(arg=sguest)
+
+group init.script (user/UTS ns, shost/sguest)
+activate "Namespace subprocess"
+"Namespace subprocess" -> "Namespace subprocess": open uid_map
+"Host actor" -> "Host actor": close sguest
+"Namespace subprocess" -> "Host actor": '.' + uid_map descriptor
+"Host actor" -> "Host actor": write and close UID map
+"Namespace subprocess" -> "Namespace subprocess": write setgroups = deny
+"Namespace subprocess" -> "Namespace subprocess": open gid_map
+"Namespace subprocess" -> "Host actor": '.' + gid_map descriptor
+"Host actor" -> "Host actor": write and close GID map
+"Namespace subprocess" -> "Namespace subprocess": wait in C.read(arg, 1)
+"Host actor" -> "Namespace subprocess": release byte
+"Host actor" -> "Host actor": close shost
+"Namespace subprocess" -> "Namespace subprocess": mapping barrier completes
+"Namespace subprocess" -> "Namespace subprocess": sethostname()
+end
+deactivate "Namespace subprocess"
+
+group actor channel (guest module)
+activate "Namespace subprocess"
+"Namespace subprocess" -> "Namespace subprocess": start guest module\n(no exec)
+"Host actor" -> "Namespace subprocess": actor channel message
+"Namespace subprocess" -> "Host actor": hostname and guest UID
+end
+deactivate "Namespace subprocess"
+@enduml
+....
 
 Each socket property now has a recognizable job in the design:
 
@@ -591,7 +654,7 @@ local init_script = [[
     send_with_fd(arg, '.', procfd)
 
     -- Wait until both helpers have completed successfully.
-    C.read(arg, 1)
+    assert(C.read(arg, 1) == '.', 'mapping barrier broken')
 
     C.sethostname('rootless-guest')
 ]]
@@ -676,7 +739,7 @@ before `C.sethostname()`:
     send_with_fd(arg, '.', netns)
 
     -- Wait until loopback has been configured.
-    C.read(arg, 1)
+    assert(C.read(arg, 1) == '.', 'loopback barrier broken')
 ----
 
 On the parent side, replace `-- Release init.script only after both mappings are
@@ -811,8 +874,7 @@ destination. Afterward, they are `/` and `/oldroot`. The pivot also moves the
 process root to the tmpfs, so no `chroot()` follows.
 
 The final lazy unmount detaches the old root and all mounts below it from the
-namespace. They immediately become unavailable to new pathname lookups;
-outstanding references can delay final cleanup. See
+namespace. They immediately become unavailable to new pathname lookups. See
 https://www.mankier.com/2/pivot_root[`pivot_root(2)`] and
 https://www.mankier.com/2/umount2[`umount2(2)`] for the
 system-call rules.
@@ -928,7 +990,7 @@ safety patterns compensate for that model. When you read such a tutorial,
 translate its operations into the model from this tutorial and drop the
 precautions that address a problem Emilua does not have:
 
-* A setup command to run “inside the container” becomes a `C.*` call in
+* A setup command to run “inside the container” becomes a `pass:[C.*]` call in
   `init.script` when it needs the new namespaces' credentials or mounts, or a
   `system.spawn()` of a host program with `setns_*` descriptors as the `ip`
   helper did. Host helpers are not resolved through the guest root, so they
@@ -995,7 +1057,7 @@ local init_script = [[
     -- Sync point #1. A tmpfs mkdir() can fail with EOVERFLOW while
     -- no UID/GID mapping exists:
     -- https://bugzilla.kernel.org/show_bug.cgi?id=183461
-    C.read(arg, 1)
+    assert(C.read(arg, 1) == '.', 'mapping barrier broken')
 
     local userns = C.open('/proc/self/ns/user', C.O_RDONLY)
     send_with_fd(arg, '.', userns)
@@ -1020,14 +1082,14 @@ local init_script = [[
     C.umount2('.', C.MNT_DETACH)
 
     -- Sync point #2. Wait for loopback setup before starting the guest module.
-    C.read(arg, 1)
+    assert(C.read(arg, 1) == '.', 'loopback barrier broken')
 
     C.sethostname('mycoolhostname')
     C.setdomainname('mycooldomainname')
     C.umask(mode(0, 2, 2))
 
     -- Empty the bounding set while CAP_SETPCAP is still effective.
-    local all_capabilities = [[
+    local all_capabilities = [=[
         CAP_CHOWN CAP_DAC_OVERRIDE CAP_DAC_READ_SEARCH CAP_FOWNER CAP_FSETID
         CAP_KILL CAP_SETGID CAP_SETUID CAP_SETPCAP CAP_LINUX_IMMUTABLE
         CAP_NET_BIND_SERVICE CAP_NET_BROADCAST CAP_NET_ADMIN CAP_NET_RAW
@@ -1037,7 +1099,7 @@ local init_script = [[
         CAP_AUDIT_WRITE CAP_AUDIT_CONTROL CAP_SETFCAP CAP_MAC_OVERRIDE
         CAP_MAC_ADMIN CAP_SYSLOG CAP_WAKE_ALARM CAP_BLOCK_SUSPEND CAP_AUDIT_READ
         CAP_PERFMON CAP_BPF CAP_CHECKPOINT_RESTORE
-    ]]
+    ]=]
     for name in all_capabilities:gmatch('%S+') do
         C.cap_drop_bound(name)
     end
@@ -1131,12 +1193,12 @@ host after: host.example
 The hostnames and host UID will match your machine; the other values should
 match the output above. Notice the two filesystem checks: the new procfs is
 visible at `/proc`, while `/etc` from the old host root is not visible. The
-guest's `/` is the tmpfs containing only the `/proc`, `/tmp`, and now-empty
-`/oldroot` entries that we created.
+guest's `/` is the tmpfs containing only the `/proc` and `/tmp` entries that we
+created.
 
 The guest has an isolated UTS, PID, IPC, network, mount, and user namespace, a
-fresh procfs and tmpfs root, loopback networking, and empty ambient, permitted,
-effective, inheritable, and bounding capability sets when its module starts.
+fresh procfs and tmpfs root, loopback networking, and empty capability sets when
+its module starts.
 
 == Where to go next
 
@@ -1267,6 +1329,10 @@ replaces all of the others:
   user namespace does not help if guest code can create another user namespace
   and receive a fresh set of capabilities there. That ability also exposes
   kernel interfaces which were originally reachable only by privileged users.
+  This is the same motivation behind restrictions on unprivileged user
+  namespaces (see <<choose-the-privilege-model,Choose the privilege model>>).
+  Nesting matters here because it lets guest code regain that exposure after
+  you dropped its capabilities.
   If your threat model does not require nested containers, study seccomp or LSM
   rules that reject `CLONE_NEWUSER`, and the per-user, per-user-namespace limits
   under https://docs.kernel.org/admin-guide/sysctl/user.html[`/proc/sys/user`].
