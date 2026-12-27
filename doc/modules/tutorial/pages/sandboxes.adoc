@@ -158,7 +158,7 @@ contained in its compartment).
 ----
 local init_script = [[
     local rules = C.landlock_create_ruleset{ handled_access_fs = {
-        "execute", "write_file" "read_file", "read_dir", "remove_dir",
+        "execute", "write_file", "read_file", "read_dir", "remove_dir",
         "remove_file", "make_char", "make_dir", "make_reg", "make_sock",
         "make_fifo", "make_block", "make_sym", "refer", "truncate" } }
     set_no_new_privs()
@@ -185,3 +185,1955 @@ spawn_vm{
     }
 }
 ----
+
+== What we will build in this tutorial
+
+We will build `text-script`, a command-line program that accepts a Lua script
+and some input text:
+
+[source,console]
+----
+$ text-script scripts/uppercase.lua "Hello, Emilua"
+HELLO, EMILUA
+
+$ text-script scripts/rot13.lua "Emilua"
+Rzvyhn
+----
+
+We will begin by making these transformations work. Then we will run a script
+that tries to open an unrelated file. Our goal is not merely to run code in a
+different process. We want the transformation to keep working while that file
+remains inaccessible to the script.
+
+Finally, we will give another script access to one online dictionary service
+without giving it general network access. Each mechanism will appear only when
+we need it to make one of these results possible.
+
+[NOTE]
+.Scope
+====
+We use FreeBSD and Mise throughout. Capsicum lets us establish the boundary with
+one call, keeping enforcement small enough to inspect in a tutorial. Linux users
+may resort to external libraries such as Easybox to have Capsicum behavior
+natively emulated.
+====
+
+== Before we start
+
+We need:
+
+* a supported FreeBSD environment (however it's easy to adapt the code to Linux
+  with Easybox);
+* basic familiarity with a command-line shell;
+* Mise.
+
+The project is created incrementally. Each section creates the files it needs at
+the point where we first use them.
+
+Create the initial layout:
+
+[source,console]
+----
+$ mkdir -p src scripts fixtures
+$ cat > mise.toml <<'EOF'
+[settings]
+experimental = true
+
+[plugins]
+emilua = "https://gitlab.com/emilua/mise-emilua.git"
+
+[tools]
+emilua = "0.12.6"
+
+[vars]
+source = "src"
+output = "build/text-script"
+
+[task_config]
+includes = [
+  "git::https://gitlab.com/emilua/mise-emilua.git//tasks/lua-application?ref=master",
+]
+EOF
+$ mise trust
+$ mise install
+----
+
+When all of the files are in place, the layout will be:
+
+[literal]
+----
+text-script/
+├── mise.toml
+├── src/
+│   ├── init.lua
+│   ├── caretaker.lua
+│   └── status_helper.lua
+├── scripts/
+│   ├── uppercase.lua
+│   ├── rot13.lua
+│   ├── probe-filesystem.lua
+│   └── dictionary.lua
+└── fixtures/
+    ├── secret.txt
+    ├── libtext.awk
+    └── input.txt
+----
+
+The included application task catalog provides `build`, `run`, and `clean`.  Its
+`build` task embeds the current Lua sources under `src` in the executable. It
+does not package native shared libraries or other non-Lua resources. Rerun `mise
+run build` after changing source files.
+
+== Load and start the script without filesystem access
+
+There are two source-loading paths in this program. Keeping them separate avoids
+a common and unfortunate fix for startup errors: granting filesystem access
+just to make module loading work.
+
+=== Host source is embedded
+
+The prepared build turns `pass:[src/**]` and their host-side dependencies into
+part of the executable. We can run the resulting program from another working
+directory; it does not need to rediscover those Lua files.
+
+The host still has its ordinary ambient authority. Among other things, it can
+open the script path explicitly selected by the user. The point of the exercise
+is not to remove all authority from every process. It is to avoid transferring
+that authority automatically to the script.
+
+[TIP]
+.Native modules and the loader, when the binary is not enough
+====
+The Mise-driven build already arranges the native modules and startup
+requirements for this lesson, so we need no separate mechanism to resolve them
+for the subprocess. Do not confuse this with `source_tree_cache`: that cache
+contains Lua source text, whereas native plugins and their dependencies require
+loader resources.
+
+Reach for `native_modules_cache` when a confined actor needs native plugins that
+the build did not supply. Emilua resolves the plugins on the host *without
+loading them* and sends their descriptors to the subprocess, which loads them
+only when the script calls `require()` for them. This separation matters:
+discovering a native plugin's location must not become executing untrusted
+native code in the trusted host. A successful `require()` in the host also
+proves nothing by itself about whether the confined child can load the same
+plugin.
+
+A native plugin may depend on additional shared libraries. On FreeBSD,
+`ld_library_directories` supplies deliberately selected directory descriptors to
+the dynamic loader through `LD_LIBRARY_PATH_FDS`; it is not another list of
+plugin files. Prefer specific plugin descriptors where possible. Directory
+descriptors, the `module-id:` directory form, and `native_modules_cache = "all"`
+supply broader resources and need separate scrutiny. Do not use them as generic
+fixes for an unresolved dependency.
+
+Platform behavior matters too. FreeBSD protects native-plugin descriptors with
+Capsicum. Directory-based loader resources, especially `ld_library_directories`
+and the directory forms of the cache, need scrutiny because they can expose more
+than one intended plugin. On Linux, use Landlock to define and bound that
+filesystem authority. `native_modules_cache` supplies modules, not a substitute
+for that policy. Treat loader resources as part of the actor's authority budget,
+and check the `spawn_vm()` and Landlock references before using them.
+====
+
+=== Script source is read as data
+
+Create `src/init.lua` with the source-loading helper and the source-tree cache:
+
+[source,console]
+----
+$ cat > src/init.lua <<'EOF'
+local fs = require "filesystem"
+local inbox = require "inbox"
+local pipe = require "pipe"
+local stream = require "stream"
+local unix = require "unix"
+local system = require "system"
+local time = require "time"
+
+local enable_capsicum = true -- Set to false on Linux
+
+local function read_script_source(path)
+    local fd = fs.open(path, {"read_only"})
+    local reader = pipe.read_stream.new()
+    reader:assign(fd)
+
+    local data = byte_span.new(fs.file_size(path))
+    stream.read_all(reader, data)
+    reader:close()
+
+    return tostring(data)
+end
+
+local function new_source_tree(script_path)
+    return {
+        ["script.lua"] = read_script_source(script_path),
+    }
+end
+EOF
+----
+
+`read_script_source()` uses `filesystem.open()` and a pipe read
+stream. `fs.file_size()` sizes the buffer before `stream.read_all()`
+fills it. The function returns the source as a string.
+
+This is a trusted-side operation on a file the user selected. No script
+statement has run.
+
+We then construct a one-entry source tree:
+
+[source,lua]
+----
+local cache = {
+    ["script.lua"] = read_script_source(script_path),
+}
+----
+
+`source_tree_cache` is a recursive tree of module names and source strings.
+Emilua queries it before consulting the filesystem. Our tutorial uses one
+self-contained script, so one entry is sufficient.
+
+[TIP]
+.When the third-party entry point has its own modules
+====
+Our one-entry cache is a deliberate simplification, not a restriction imposed by
+Emilua. When runtime-supplied code uses `require()` to load its own Lua modules,
+represent that module tree in `source_tree_cache` using the names the loader
+expects. This is the option to reach for when third-party code cannot be
+embedded in the host binary but must still load without general filesystem
+access. The application decides which dependencies to collect and authorize;
+the `spawn_vm()` reference describes the recursive cache shape.
+====
+
+=== Start with the basic actor API
+
+At its simplest, Emilua creates an actor with one call:
+
+[source,lua]
+----
+local channel = spawn_vm(module)
+----
+
+An actor has an independent Lua VM and communicates through messages rather
+than shared Lua memory. That separation is useful, but it is not automatically a
+security boundary. A subprocess actor can still use the operating-system user's
+ambient authority until we restrict it.
+
+We use the table form of `spawn_vm()` to request those additional properties.
+The basic call becomes the following configuration:
+
+=== Enter Capsicum before the script starts
+
+The sandbox-relevant part of the host is this `spawn_vm()` call:
+
+[source,lua]
+----
+local fs = require "filesystem"
+
+local actor = spawn_vm{
+    module = fs.path.new("/script.lua"),
+    subprocess = {
+        init = {
+            script = "C.cap_enter()",
+        },
+        source_tree_cache = cache,
+    },
+}
+----
+
+The module name `/script.lua` identifies the entry in our supplied source tree.
+It is not a grant to open that host path. The cache lives an in-memory
+Emilua-controlled location.
+
+`subprocess.init.script` runs in the new process before the script's Lua VM
+starts. On FreeBSD, `C.cap_enter()` enters Capsicum capability mode. After this
+point, the script can use resources already made available to it, but it cannot
+acquire arbitrary new resources by naming them through operations such as
+`open(path)` or `connect(address)`.
+
+The order is important:
+
+. the host reads the script as data;
+. the host supplies the source cache and creates the subprocess;
+. the initialization script enters capability mode;
+. only then does Emilua start the script's entry module.
+
+== Stream text through a pipe and a Unix socket
+
+The script needs input and a way to return output. It does not need the host's
+terminal, and it does not need a general-purpose channel back to the host.
+
+[quote, "Robert N. M. Watson et al., Capsicum: practical capabilities for UNIX"]
+____
+Compartmentalised application development is, of necessity, distributed
+application development, with software components running in different
+processes and communicating via message passing.
+____
+
+The actor channel, input pipe, and output socket make that distributed
+structure concrete in our small program.
+
+=== Give the script an input pipe
+
+The supervisor creates the input pipe. The script will create a connected Unix
+stream socket pair for output and return one socket descriptor through the
+caretaker introduced in the next section:
+
+[source,lua]
+----
+local pipe = require "pipe"
+
+local script_input, host_input_writer = pipe.pair()
+script_input = script_input:release()
+----
+
+The names describe who uses each resource:
+
+[cols="1,1,2",options="header"]
+|===
+| Channel | Script receives or creates | Supervisor retains
+
+| Input pipe
+| Receives `script_input`, for reading
+| `host_input_writer`, for writing
+
+| Output Unix socket
+| Creates a connected pair and returns one descriptor
+| Accepts the returned socket after validation
+|===
+
+After creating the actor, the supervisor sends the input end and the caretaker's
+address:
+
+[source,lua]
+----
+actor:send{
+    in_ = script_input,
+    send_to = caretaker,
+}
+
+script_input:close()
+----
+
+The actor channel delivers the initial descriptor and address. Thereafter,
+application data flows through the input pipe and output socket.
+
+At this point, the connection to capability-based security is concrete. The
+script cannot acquire arbitrary new resources by naming them, but it can use
+resources explicitly handed to it: its source-cache entry, actor inbox, input
+pipe, and the output socket it creates. Emilua's actor model gives us a way to
+transfer those resources and to reason about which component received them.
+
+Closing the supervisor's copy of the transferred input end matters. EOF and
+channel lifetime depend on which descriptors remain open. The script likewise
+closes its copy of the output descriptor after sending it.
+
+=== Stream uppercase text
+
+Create `scripts/uppercase.lua`. The script receives its input through the pipe
+and writes each uppercase chunk as soon as it is read:
+
+[source,console]
+----
+$ cat > scripts/uppercase.lua <<'EOF'
+local inbox = require "inbox"
+local pipe = require "pipe"
+local stream = require "stream"
+local unix = require "unix"
+
+local msg = inbox:receive()
+local output_reader, output = unix.stream.socket.pair()
+output_reader = output_reader:release()
+msg.send_to:send{kind = "output", out = output_reader}
+output_reader:close()
+
+local input = pipe.read_stream.new()
+input:assign(msg.in_)
+local buffer = byte_span.new(4096)
+while true do
+    local count = input:read_some(buffer)
+    local chunk = buffer:first(count)
+    chunk:inplace_upper()
+    stream.write_all(output, chunk)
+end
+EOF
+----
+
+Each iteration:
+
+. reads up to 4096 bytes;
+. uppercases ASCII letters in that chunk, in place;
+. writes the transformed chunk before reading another one.
+
+Because this is an ASCII-level bytewise algorithm, chunks are independent. We
+are not implementing Unicode case mapping, and there is no code-point state to
+carry across reads.
+
+An EOF exception will abort the actor. On actor abortion, its output socket
+will close and signal EOF back to the other side.
+
+=== Stream the supervisor's side
+
+The supervisor writes input and copies output concurrently. We will append the
+complete `run_plugin()` function after introducing the two small helpers it
+uses. For now, follow the data flow through the supervisor.
+
+One fiber writes input and closes the pipe to signal EOF. Meanwhile, the
+supervisor copies output directly to its own stdout:
+
+[source,lua]
+----
+local system = require "system"
+local unix = require "unix"
+
+local output = unix.stream.socket.new()
+output:assign(receive_output(actor, caretaker))
+
+local buffer = byte_span.new(4096)
+while pcall(function()
+    local count = output:read_some(buffer)
+    stream.write_all(system.out, buffer:first(count))
+end) do end
+
+output:close()
+----
+
+There is no growing result string. A result chunk reaches stdout as soon as the
+supervisor reads it.
+
+The input writer and output copier must both be able to make progress. If the
+supervisor tried to finish all input before reading any output, channel
+backpressure could deadlock the exchange: the script might wait for the output
+socket to drain while the supervisor waited for the input pipe to drain.
+
+[literal]
+----
+input chunk
+  ─► supervisor input writer
+  ─► script reads chunk
+  ─► ASCII uppercase in place
+  ─► script writes transformed chunk
+  ─► supervisor reads chunk
+  ─► supervisor writes chunk to stdout
+----
+
+== Accept output from an untrusted actor
+
+The streaming script already creates its output socket pair and returns one
+descriptor through an actor message. Unlike the supervisor-created input pipe,
+that returned descriptor is supplied by untrusted code (we wrote our own in the
+example, so it's not untrusted now, but the program is expected to accept
+arbitrary Lua scripts). We will now mediate and validate it.
+
+The supervisor must now accept a message and a descriptor produced by untrusted
+code. It must decide what to do when that message has the wrong shape, the
+descriptor has the wrong type, output never ends, or the script produces too
+much data.
+
+=== Introduce a shared-inbox problem
+
+Before handing our inbox to the script, start a small trusted helper that also
+reports status to the supervisor:
+
+[source,lua]
+----
+local status_helper = spawn_status_helper()
+status_helper:send(inbox)
+----
+
+The status helper represents trusted actors that perform other jobs for the
+supervisor. Its messages are expected in the same inbox that we are about to
+give to the untrusted script.
+
+Now we have two different kinds of senders:
+
+[cols="1,2,2",options="header"]
+|===
+| Sender | Trust | Example message
+
+| Trusted status helper
+| We control its code and its job
+| `{ kind = "status" }`
+
+| Untrusted text script
+| Its code and messages are hostile
+| `{ kind = "output", out = ... }`
+|===
+
+If we hand the same inbox to both, the untrusted script can also send
+`{ kind = "status" }`. The supervisor cannot use the message contents to tell
+whether it came from the trusted status helper or from the untrusted script.
+The channel has become tainted.
+
+=== Use a one-shot inbox caretaker
+
+Create a fresh helper to mediate the untrusted script's output. The helper is a
+one-shot inbox caretaker: a small trusted policy actor that forwards one
+permitted output message and then finishes or is revoked.
+
+[source,lua]
+----
+local caretaker = spawn_output_caretaker()
+caretaker:send(inbox)
+----
+
+Give the supervisor's address only to the trusted helper and caretaker. Give the
+untrusted script its input pipe and the caretaker's address:
+
+[source,lua]
+----
+actor:send{
+    in_ = script_input,
+    send_to = caretaker,
+}
+----
+
+The untrusted script never receives the supervisor's address. It can reach the
+supervisor only through the caretaker, which exposes just the output operation
+allowed by our policy. The supervisor retains the ability to revoke that path
+without closing its own inbox or the trusted status helper's channel.
+
+[ditaa, caretaker_inbox]
+....
++----------------------------+
+| Trusted status helper      |
++-------------+--------------+
+              |
+              | status
+              v
++----------------------------+
+| Supervisor inbox           |
++-------------+--------------+
+              ^
+              |
+              | validated output, once only
+              |
++-------------+--------------+
+| One shot inbox caretaker   |
++-------------+--------------+
+              ^
+              |
+              | output descriptor
+              |
++-------------+--------------+
+| Untrusted script           |
++----------------------------+
+....
+
+The caretaker is the sacrificial component exposed to untrusted messages. It
+has no unrelated jobs or resources. Its small policy implementation is trusted,
+but its input and output remain untrusted. A fresh caretaker is created for
+every untrusted job so one job cannot interfere with another job's channel.
+
+Create the caretaker itself in `src/caretaker.lua`:
+
+[source,console]
+----
+$ cat > src/caretaker.lua <<'EOF'
+local inbox = require "inbox"
+
+local supervisor = inbox:receive()
+
+local function forward_output(msg)
+    if type(msg) ~= "table" or msg.kind ~= "output" then
+        return false
+    end
+
+    local fd = msg.out
+    local ok, kind = pcall(function()
+        -- For subprocess-based actors, recursive serialization is blocked
+        -- so any object in the level-1 message cannot be a nested Lua table.
+        -- Therefore "type" here can only happen if `fd` is a file descriptor.
+        return fd.type
+    end)
+
+    if not ok or kind ~= "socket" then
+        return false
+    end
+
+    supervisor:send{kind = "output", out = fd}
+    return true
+end
+
+if not forward_output(inbox:receive()) then
+    error("invalid output message")
+end
+EOF
+----
+
+The status helper has only one job: prove that a trusted sender also needs the
+supervisor's inbox. Create `src/status_helper.lua`:
+
+[source,console]
+----
+$ cat > src/status_helper.lua <<'EOF'
+local inbox = require "inbox"
+
+local supervisor = inbox:receive()
+supervisor:send{kind = "status"}
+EOF
+----
+
+Append the helper constructors and output receiver to `src/init.lua`:
+
+[source,console]
+----
+$ cat >> src/init.lua <<'EOF'
+local function spawn_status_helper()
+    local actor = spawn_vm("./status_helper")
+    actor:send(inbox)
+    return actor
+end
+
+local function spawn_output_caretaker()
+    local actor = spawn_vm{
+        module = "./caretaker",
+        subprocess = {},
+    }
+    actor:send(inbox)
+    return actor
+end
+
+local function receive_output(actor, caretaker)
+    local msg = inbox:receive()
+    if type(msg) == "table" and msg.kind == "status" then
+        msg = inbox:receive()
+    end
+
+    if type(msg) ~= "table" or msg.kind ~= "output" then
+        actor:kill()
+        caretaker:kill()
+        error("invalid output message")
+    end
+
+    caretaker:close()
+    return msg.out
+end
+EOF
+----
+
+=== Change the output protocol
+
+The script uses the caretaker's address to return one descriptor from a new
+Unix stream socket pair:
+
+[source,lua]
+----
+local unix = require "unix"
+local output_reader, output_writer = unix.stream.socket.pair()
+output_reader = output_reader:release()
+
+msg.send_to:send{
+    kind = "output",
+    out = output_reader,
+}
+
+output_reader:close()
+----
+
+The script retains `output_writer` and uses it for transformed text. Releasing
+and then closing `output_reader` drops the script's own copy of the descriptor
+sent to the caretaker. The role names describe our protocol; Unix stream sockets
+are bidirectional.
+
+The supervisor can now distinguish its message sources by topology rather than
+by trusting fields supplied by the untrusted script:
+
+* status messages arrive directly from the trusted status helper;
+* output descriptors arrive only through the caretaker.
+
+The caretaker accepts only output messages, so the untrusted script cannot use
+this path to impersonate the trusted status helper.
+
+=== Validate at the forwarding boundary
+
+The caretaker checks the message shape and descriptor type before it forwards
+anything:
+
+[source,lua]
+----
+local function forward_output(msg)
+    if type(msg) ~= "table" or msg.kind ~= "output" then
+        return false
+    end
+
+    local fd = msg.out
+    local ok, kind = pcall(function()
+        -- For subprocess-based actors, recursive serialization is blocked
+        -- so any object in the level-1 message cannot be a nested Lua table.
+        -- Therefore "type" here can only happen if `fd` is a file descriptor.
+        return fd.type
+    end)
+
+    if not ok or kind ~= "socket" then
+        return false
+    end
+
+    supervisor:send{kind = "output", out = fd}
+
+    return true
+end
+
+if not forward_output(inbox:receive()) then
+    error("invalid output message")
+end
+----
+
+`file_descriptor.type` reports `"socket"` for a socket. If the value is
+missing, closed, or another kind of object, the caretaker closes the received
+value when possible and finishes without forwarding it. No invalid message
+reaches the supervisor.
+
+The socket-only rule is also an availability policy. Only sockets accept
+`MSG_DONTWAIT` on `recv()`, allowing a receive to return immediately when no
+data is ready instead of blocking the host's thread. Other descriptor types do
+not support that per-receive flag; handling them safely can require a separate
+proactor or AIO design. If we accepted an arbitrary descriptor, the untrusted
+actor could exploit its blocking behavior to deny service to the supervisor.
+We reject non-sockets instead of taking on that risk and complexity.{_}footnote:[https://blog.emilua.org/2025/01/12/software-sandboxing-basics/#_non_blocking_io_on_unix_it_sucks]
+
+Emilua's Unix stream socket operations provide the nonblocking socket path used
+by this tutorial. The watchdog below is still necessary: nonblocking I/O does
+not force an untrusted peer to produce output or EOF.
+
+The supervisor still checks the expected message kind before assigning the
+returned descriptor. It closes the caretaker after accepting the single forward,
+not its own inbox:
+
+[source,lua]
+----
+local function receive_output(actor, caretaker)
+    local msg = inbox:receive()
+
+    if type(msg) == "table" and msg.kind == "status" then
+        -- Handle a status update from the trusted status helper.
+        msg = inbox:receive()
+    end
+
+    if type(msg) ~= "table" or msg.kind ~= "output" then
+        actor:kill()
+        caretaker:kill()
+        error("invalid output message")
+    end
+
+    caretaker:close()
+    return msg.out
+end
+----
+
+The status branch shows the routing explicitly: a status message is handled as
+an update from the trusted helper, while an output message is accepted from the
+caretaker. Other trusted helpers can continue using the supervisor's inbox.
+Revoking this caretaker stops only the untrusted script's forwarding path.
+
+[TIP]
+.What the caretaker proves—and what it does not
+====
+The supervisor knows that output came through the fresh caretaker, not that it
+came directly from the originally selected script. If the script delegates the
+caretaker's address to another actor, that actor can use the same path.
+Capability delegation is transitive.
+
+This one-shot inbox caretaker is not a full membrane: it does not wrap or
+attenuate the capabilities it forwards, and it does not make every delegated
+capability revocable.
+====
+
+[TIP]
+.What descriptor validation cannot prove
+====
+The socket check rejects many wrong objects, but it does not prove that the
+peer is honest or that reads will complete. A script can return a socket with no
+useful writer, withhold EOF, or misbehave after a valid check.
+
+On FreeBSD, `cap_rights_contains()` and `cap_rights_limit()` can further inspect
+or restrict descriptor operations. Those are platform-specific tools, not a
+substitute for protocol validation or for a portable Linux policy. In this
+exercise, an unsuitable socket or other I/O failure is treated as a protocol
+failure, not mistaken for normal EOF.
+====
+
+=== Start a watchdog
+
+A script can keep the supervisor waiting forever by not producing output or by
+leaving the output socket open. Before accepting output, start a watchdog:
+
+[source,lua]
+----
+local sleep = require "time".sleep
+
+local finished = false
+
+spawn(function()
+    sleep(5)
+
+    if not finished then
+        actor:kill()
+        caretaker:kill()
+    end
+end):detach()
+----
+
+This is an availability timeout, not a timer used to synchronize normal message
+ordering. The normal path finishes when the supervisor reaches output EOF. The
+watchdog terminates the actor and caretaker only if that does not happen within
+the chosen bound.
+
+=== Stream with an output limit and real error handling
+
+We will also stop the script after 64 KiB of output. Streaming already bounds
+our memory use, but it does not stop an infinite stream from consuming the
+supervisor's time or filling the user's terminal.
+
+The read loop now distinguishes ordinary EOF from every other failure:
+
+[source,lua]
+----
+local asio_error = require "asio_error"
+local unix = require "unix"
+local output = unix.stream.socket.new()
+output:assign(receive_output(actor, caretaker))
+
+local buffer = byte_span.new(4096)
+local received = 0
+
+while true do
+    local ok, err = pcall(function()
+        local count = output:read_some(buffer)
+
+        received = received + count
+        if received > 65536 then
+            error("output limit exceeded")
+        end
+
+        stream.write_all(system.out, buffer:first(count))
+    end)
+
+    if ok then
+        -- The next chunk is ready to read.
+    elseif err == asio_error.misc.eof then
+        break
+    else
+        actor:kill()
+        caretaker:kill()
+        break
+    end
+end
+
+finished = true
+output:close()
+actor:close()
+caretaker:close()
+status_helper:close()
+----
+
+A non-EOF read error is not normal termination. The same applies when the output
+limit is exceeded or stdout fails. We kill the actor and caretaker rather than
+silently accepting the condition as though the script had closed a well-formed
+stream. The trusted status helper need not be killed for an untrusted output
+failure, although this one-shot program closes it during its own cleanup.
+
+=== Try the failure cases
+
+Make one change at a time and observe the response:
+
+* Return a string instead of a socket descriptor. The caretaker's descriptor
+  inspection fails and no message is forwarded to the supervisor.
+* Return a pipe instead of a socket. The caretaker rejects it at the forwarding
+  boundary; the supervisor never attempts to read a descriptor that cannot use
+  the socket nonblocking-receive model.
+* Return a valid socket but never write or close it. The watchdog terminates the
+  actor and caretaker after five seconds instead of leaving the supervisor
+  waiting indefinitely.
+* Generate more than 64 KiB. The supervisor stops the actor at the output limit
+  instead of copying an unbounded stream.
+* Make the untrusted script send `{ kind = "status" }`. The caretaker rejects it
+  instead of allowing it to impersonate the trusted status helper.
+
+These are policy decisions, not proofs that the script has become trustworthy.
+The output can still be false or malicious, the timeout can interrupt a slow but
+legitimate job, and the byte limit can reject valid large output. Production
+applications need limits chosen for their actual workloads, plus CPU, memory,
+and other process-level controls where appropriate.
+
+=== Why the caretaker earns its complexity
+
+Without the trusted status helper, this one-shot program could simply lend its
+inbox to the untrusted script, accept one message, and close the inbox. That is
+the smaller solution and the better one when no other actors need the channel.
+
+Once trusted helpers and untrusted code must share the inbox, that shortcut no
+longer works. The caretaker earns its additional process and lifecycle by
+preserving message provenance: status comes directly from a trusted helper,
+while untrusted output arrives only through a fresh, revocable caretaker. That
+is the problem the pattern solves and the reason to reach for it.
+
+
+== Run the first result
+
+All of the files used by the basic launcher now exist. Append `run_plugin()` and
+the command-line dispatch to `src/init.lua`:
+
+[source,console]
+----
+$ cat >> src/init.lua <<'EOF'
+local function run_plugin(script_path, input_text)
+    local cache = new_source_tree(script_path)
+    local actor = spawn_vm{
+        module = fs.path.new("/script.lua"),
+        subprocess = {
+            init = {
+                script = enable_capsicum and "C.cap_enter()" or " ",
+            },
+            source_tree_cache = cache,
+        },
+    }
+
+    local input, input_writer = pipe.pair()
+    local caretaker = spawn_output_caretaker()
+    local status_helper = spawn_status_helper()
+
+    actor:send{in_ = input, send_to = caretaker}
+    input:close()
+
+    spawn(function() pcall(function()
+        stream.write_all(input_writer, input_text)
+        input_writer:close()
+    end) end):detach()
+
+    local finished = false
+    spawn(function()
+        time.sleep(5)
+        if not finished then
+            actor:kill()
+            caretaker:kill()
+        end
+    end):detach()
+
+    local output = unix.stream.socket.new()
+    output:assign(receive_output(actor, caretaker))
+
+    local buffer = byte_span.new(4096)
+    local received = 0
+
+    while true do
+        local ok, err = pcall(function()
+            local count = output:read_some(buffer)
+            received = received + count
+            if received > 65536 then
+                error("output limit exceeded")
+            end
+            stream.write_all(system.out, buffer:first(count))
+        end)
+
+        if ok then
+            -- Continue with the next chunk.
+        elseif err == require "asio_error".misc.eof then
+            break
+        else
+            actor:kill()
+            caretaker:kill()
+            break
+        end
+    end
+
+    finished = true
+    output:close()
+    actor:close()
+    caretaker:close()
+    status_helper:close()
+end
+local arguments = system.arguments
+local script_path = arguments[3] or "scripts/uppercase.lua"
+local input_text = arguments[4] or "Hello, Emilua"
+run_plugin(script_path, input_text)
+EOF
+----
+
+The generated executable exposes command-line arguments through
+`system.arguments`. The first two entries are the runtime and application entry
+slots, so this project's first user-supplied argument is at index 3.
+
+Build the executable and run the uppercase script:
+
+[source,console]
+----
+$ mise run build
+$ ./build/text-script scripts/uppercase.lua "Hello, Emilua"
+HELLO, EMILUA
+----
+
+The host read the selected script as data. The script transformed its input in a
+separate, confined actor and returned output through the validated Unix socket.
+
+== Observe the boundary
+
+A successful transformation alone does not show which authority was removed.
+Create a fixture that the host can read and a script that tries to open it:
+
+[source,console]
+----
+$ cat > fixtures/secret.txt <<'EOF'
+Only the supervisor may read this.
+EOF
+$ cat > scripts/probe-filesystem.lua <<'EOF'
+local inbox = require "inbox"
+local pipe = require "pipe"
+local stream = require "stream"
+local unix = require "unix"
+local fs = require "filesystem"
+
+local msg = inbox:receive()
+local output_reader, output = unix.stream.socket.pair()
+output_reader = output_reader:release()
+msg.send_to:send{kind = "output", out = output_reader}
+output_reader:close()
+
+local ok, fd = pcall(fs.open, fs.path.new("fixtures/secret.txt"), {"read_only"})
+if ok then
+    fd:close()
+    stream.write_all(output, "script opened the secret fixture\n")
+else
+    stream.write_all(output, "script could not open the secret fixture\n")
+end
+
+output:close()
+EOF
+----
+
+The probe does not need its input pipe for this experiment. Run it:
+
+[source,console]
+----
+$ ./build/text-script scripts/probe-filesystem.lua "ignored"
+script could not open the secret fixture
+----
+
+The host read the external script and can read the fixture. The script cannot
+acquire the same file by naming it. This is the difference between possessing
+the host's ambient authority and receiving only explicit resources.
+
+This experiment does not prove that the script is trustworthy or harmless. It
+can still return false output, loop forever, consume resources, or misuse data
+we deliberately send to it. We have restricted additional authority; we have not
+guaranteed correctness, availability, or resource limits.
+
+Also, not sharing the terminal removes direct TTY authority; it does not
+sanitize terminal control sequences in untrusted output. Our fixtures use plain
+text. A production host must separately decide how to encode or sanitize output
+for its display context.
+
+== Write a script of our own
+
+Copy `uppercase.lua` to `rot13.lua`. Keep the input-pipe and output-socket
+setup and the streaming loop, but replace the uppercase operation with a
+bytewise ROT13 transformation. Like
+ASCII uppercase, ROT13 processes each byte independently, so it needs no state
+between chunks.
+
+[source,console]
+----
+$ cp scripts/uppercase.lua scripts/rot13.lua
+$ cat > scripts/rot13.lua <<'EOF'
+local inbox = require "inbox"
+local pipe = require "pipe"
+local stream = require "stream"
+local unix = require "unix"
+
+local function rot13_byte(c)
+    if c >= 65 and c <= 90 then
+        return 65 + (c - 65 + 13) % 26
+    elseif c >= 97 and c <= 122 then
+        return 97 + (c - 97 + 13) % 26
+    end
+    return c
+end
+
+local msg = inbox:receive()
+local output_reader, output = unix.stream.socket.pair()
+output_reader = output_reader:release()
+msg.send_to:send{kind = "output", out = output_reader}
+output_reader:close()
+
+local input = pipe.read_stream.new()
+input:assign(msg.in_)
+local buffer = byte_span.new(4096)
+while pcall(function()
+    local count = input:read_some(buffer)
+    for i = 0, count - 1 do
+        buffer[i] = rot13_byte(buffer[i])
+    end
+    stream.write_all(output, buffer:first(count))
+end) do end
+
+output:close()
+EOF
+----
+
+Apply that helper to each byte in the chunk and write the transformed chunk
+before reading more input. Run the finished script:
+
+[source,console]
+----
+$ ./build/text-script scripts/rot13.lua "Emilua"
+Rzvyhn
+----
+
+The supervisor did not change. We wrote new third-party behavior behind the
+same code-loading and data-channel boundary.
+
+[NOTE]
+.A useful stopping point
+====
+Repeat the uppercase, ROT13, and filesystem-probe runs until the roles feel
+familiar: trusted host, external source, confined actor, input pipe, output
+socket. The next exercise adds narrowly mediated network access.
+====
+
+== Add an online dictionary script
+
+The next script accepts one ASCII word and returns a definition. It reads the
+word from the same input pipe and writes the response to the output socket it
+returns through the one-shot inbox caretaker. Its network code looks like
+ordinary Emilua code:
+
+[source,console]
+----
+$ cat > scripts/dictionary.lua <<'EOF'
+local inbox = require "inbox"
+local pipe = require "pipe"
+local stream = require "stream"
+local unix = require "unix"
+local ip = require "ip"
+
+local function read_all(stream_)
+    local data = byte_span.new(0)
+    local buffer = byte_span.new(4096)
+    while pcall(function()
+        local count = stream_:read_some(buffer)
+        data = byte_span.append(data, buffer:first(count))
+    end) do end
+    return data
+end
+
+local msg = inbox:receive()
+local input = pipe.read_stream.new()
+input:assign(msg.in_)
+local word = tostring(read_all(input)):gsub("%s+", "")
+if word == "" then
+    word = "hello"
+end
+
+local sock = ip.tcp.dial("dict.org:2628")
+stream.write_all(sock, "DEFINE ! " .. word .. "\r\nQUIT\r\n")
+
+local output_reader, output = unix.stream.socket.pair()
+output_reader = output_reader:release()
+msg.send_to:send{kind = "output", out = output_reader}
+output_reader:close()
+
+stream.write_all(output, read_all(sock))
+output:close()
+EOF
+----
+
+We use the DICT protocol because a request and response are plain text. After
+reading the server greeting, a minimal query is:
+
+[source,text]
+----
+DEFINE ! hello
+----
+
+The `!` asks the server to search until it finds the first matching dictionary.
+The script writes the response to its output socket. Protocol framing is not
+the subject of this lesson; DNS resolution and connection authorization are.
+
+[NOTE]
+.Why not an HTTPS/JSON API here?
+====
+HTTPS would add trust-store and certificate-loading behavior, while JSON would
+add another parser. Those are useful later exercises, but they would hide the
+first `getaddrinfo` and connection policies behind unrelated setup. DICT keeps
+the network path small. It is also plaintext, so use only ordinary words and
+expect no transport confidentiality from this exercise.
+====
+
+=== Mediate DNS and TCP connections
+
+The dictionary's ordinary `ip.tcp.dial()` call needs two operations that the
+confined actor cannot perform with ambient authority: resolve a hostname with
+`getaddrinfo` and connect a TCP socket. `libc_service` forwards these requests
+to a policy in the trusted supervisor. It is a compatibility and mediation
+mechanism, not the sandbox boundary; Capsicum remains the backstop.
+
+First, let `run_plugin()` accept an optional service slave and pass it to the
+actor. Change its signature to:
+
+[source,lua]
+----
+local function run_plugin(script_path, input_text, libc_slave)
+    -- Keep the existing body.
+end
+----
+
+Add this field to the same actor's `subprocess` table:
+
+[source,lua]
+----
+subprocess = {
+    -- Keep the existing fields.
+    libc_service = libc_slave,
+}
+----
+
+Other scripts pass `nil`, so they receive no mediated network operations. Only
+the dictionary run creates a slave.
+
+Our policy permits DNS resolution for `dict.org` on port 2628. It returns one
+resolved address to the actor and remembers that address and port. A later TCP
+connection is permitted only to that saved endpoint and only after the supplied
+descriptor has been validated as the expected kind of TCP socket. Every other
+request falls back to `master:use_slave_credentials()`; it is not executed with
+the supervisor's authority.
+
+Insert these definitions immediately before the command-line dispatch:
+
+[source,lua]
+----
+local function new_dictionary_service()
+    local ip = require "ip"
+    local libc_service = require "libc_service"
+    local master, slave = libc_service.new()
+
+    spawn(function() pcall(function()
+        local authorized_host, authorized_port
+
+        local function authorize_connect(master, family)
+            local addr, port = master:arguments()
+            local fd = master:descriptors()
+            if addr ~= authorized_host or port ~= authorized_port or
+                not fd:is_socket(family, "stream", "tcp")
+            then
+                fd:close()
+                master:use_slave_credentials()
+                return
+            end
+
+            local sock = ip.tcp.socket.new()
+            sock:assign(family == "inet" and "v4" or "v6", fd)
+            sock:connect(addr, port)
+            sock:close()
+            master:send(0)
+        end
+
+        local handlers = {
+            getaddrinfo = function(master)
+                local host, port, protocol = master:arguments()
+                if host ~= "dict.org" or port ~= "2628" or
+                    (protocol ~= nil and protocol ~= "tcp")
+                then
+                    master:use_slave_credentials()
+                    return
+                end
+
+                local entry = ip.tcp.get_address_info(host, port)[1]
+                authorized_host = entry.address
+                authorized_port = entry.port
+                master:send{entry.address, entry.port}
+            end,
+            connect_inet = function(master)
+                authorize_connect(master, "inet")
+            end,
+            connect_inet6 = function(master)
+                authorize_connect(master, "inet6")
+            end,
+        }
+
+        while true do
+            master:receive()
+            local handler = handlers[master.function_]
+            if handler then
+                handler(master)
+            else
+                master:use_slave_credentials()
+            end
+        end
+    end) end):detach()
+
+    return slave
+end
+
+local function run_selected_script(script_path, input_text)
+    local libc_slave
+    if script_path == "scripts/dictionary.lua" then
+        libc_slave = new_dictionary_service()
+    end
+    run_plugin(script_path, input_text, libc_slave)
+end
+----
+
+The trusted host performs the authorized resolution and connection. The actor
+keeps using its normal `ip.tcp.dial()` API, but it cannot turn that API into a
+request for an arbitrary endpoint. Replace the dispatch's final
+`run_plugin(script_path, input_text)` call with:
+
+[source,lua]
+----
+run_selected_script(script_path, input_text)
+----
+
+Now the mediation is in place. Rebuild before running the dictionary:
+
+[source,console]
+----
+$ mise run build
+----
+
+Run the dictionary script:
+
+[source,console]
+----
+$ ./build/text-script scripts/dictionary.lua "hello"
+Hello \Hel*lo"\, interj. & n.
+   An exclamation used as a greeting, to call attention, as an
+   exclamation of surprise, or to encourage one...
+----
+
+The definition text and the server selected by DNS can vary. The expected
+result is a definition, not byte-for-byte equality with this example.
+
+Now run the filesystem probe again:
+
+[source,console]
+----
+$ ./build/text-script scripts/probe-filesystem.lua "ignored"
+script could not open the secret fixture
+----
+
+Mediation did not turn every request into a trusted operation.
+
+== Run a legacy program without giving it the filesystem
+
+The dictionary script showed how to mediate operations for code we control. We
+will now use gawk to examine an existing native program whose loading behavior
+we did not write.
+
+The goal is not simply to make gawk print uppercase text. It is to discover what
+must exist before a legacy program can run without general filesystem access.
+We will proceed in three stages:
+
+. an AWK program supplied in `argv`;
+. an AWK source library opened through `libc_service`;
+. the existing `readfile.so` native extension loaded by gawk.
+
+=== Inventory the startup requirements
+
+Before launching anything, write down the resources the program and its loader
+will need. Our project uses this inventory:
+
+[cols="1,2,3",options="header"]
+|===
+| Resource | Why it is needed | How we supply it
+
+| Gawk executable
+| `execvp()` and the ELF interpreter must start the real program
+| Normal executable lookup
+
+| `libemilua-preload-libc`
+| Interposes selected libc calls and initializes `libc_service`
+| `LD_PRELOAD` and `EMILUA_LIBC_SERVICE_FD=3`
+
+| AWK library
+| Supplies `uppercase()` for the `-i` example
+| Opened on the trusted side and returned through `libc_service`
+
+| `readfile.so`
+| Supplies `readfile()` for the native-extension example
+| gawk's normal `-l` extension lookup
+
+| Input data
+| Supplies text to transform
+| `stdin` for the first two stages; one authorized path for the extension
+
+| Output
+| Returns transformed text without sharing a terminal
+| A pipe captured by the supervisor
+
+|===
+
+=== Launch with only the service descriptor
+
+`system.spawn()` lets us assign the slave to child descriptor 3. We do not add
+any other descriptor-based loader resources:
+
+[source,lua]
+----
+local preload_path = system.environment.EMILUA_PRELOAD_LIBC_PATH
+
+local extra_fds = {
+    [3] = slave,
+}
+
+local environment = {
+    LD_PRELOAD = preload_path,
+    EMILUA_LIBC_SERVICE_FD = "3",
+    LC_ALL = "C",
+    AWKPATH = "",
+}
+----
+
+`LD_PRELOAD` names Emilua's trusted preload library. `EMILUA_LIBC_SERVICE_FD=3`
+tells that library where to find the libc_service's slave. The build supplies
+`preload_path`; gawk's normal executable and extension lookup handles the rest.
+
+The actual launch is:
+
+[source,lua]
+----
+local child = system.spawn{
+    program = "gawk",
+    arguments = arguments,
+    environment = environment,
+    stdin = input_fd,
+    stdout = output_fd,
+    stderr = nil,
+    extra_fds = extra_fds,
+}
+
+child:wait()
+----
+
+The host opens `fixtures/input.txt` as `input_fd` for the stages that read from
+standard input and creates and releases `output_fd` as before. Gawk reads from
+`stdin`, so no input-path policy is needed for the main script.
+
+=== Stage 1: put the AWK program in `argv`
+
+Create the input used by all three stages:
+
+[source,console]
+----
+$ cat > fixtures/input.txt <<'EOF'
+Hello, Emilua
+EOF
+----
+
+For the first run, we put the entire transformation in `argv`:
+
+[source,lua]
+----
+local arguments = {
+    "gawk",
+    "-b",
+    "-S",
+    "-e",
+    "{ print toupper($0) }",
+}
+----
+
+`-b` keeps the example bytewise. On Linux control runs, `-S` also disables
+`system()`, input and output redirections, and dynamic extensions. There is no
+main-script file to open and no input filename to authorize.
+
+=== Stage 2: authorize one AWK library
+
+Move the transformation into `fixtures/libtext.awk`:
+
+[source,console]
+----
+$ cat > fixtures/libtext.awk <<'EOF'
+function uppercase(s) {
+    return toupper(s)
+}
+EOF
+----
+
+Now gawk must open that library using `-i`:
+
+[source,lua]
+----
+local arguments = {
+    "gawk",
+    "-b",
+    "-S",
+    "-i",
+    "fixtures/libtext.awk",
+    "-e",
+    "{ print uppercase($0) }",
+}
+----
+
+`AWKPATH` is empty, so gawk does not get a broad search path for source code.
+The explicit `-i` path is the only library request we intend to satisfy.
+
+The supervisor returns a descriptor only for the current stage's exact
+authorized path. Every other operation falls back to
+`master:use_slave_credentials()` rather than executing with host authority.
+
+=== Stage 3: load the existing `readfile.so` extension
+
+For the extension stage, use gawk's existing `readfile.so` module and
+`toupper(readfile("fixtures/input.txt"))`:
+
+[source,lua]
+----
+local readfile_fd = fs.open(fs.path.new("fixtures/input.txt"), {"read_only"})
+
+local arguments = {
+    "gawk",
+    "-b",
+    "-l",
+    "readfile",
+    "-e",
+    [[{ print toupper(readfile("fixtures/input.txt")) }]],
+}
+----
+
+For this stage, `stdin` is `nil`: the extension itself opens
+`fixtures/input.txt`. The supervisor returns `readfile_fd` for that exact path
+through the mediated `open()` call.
+
+We do not use `-S` because it disables dynamic extensions. `readfile.so` is
+supplied by gawk's normal extension search path, so this stage also demonstrates
+that `AWKLIBPATH` and the ELF loader's directories are separate concerns. We are
+not creating a new extension or preloading a custom library.
+
+=== Enter Capsicum after gawk has loaded
+
+The three stages establish what gawk needs during startup. On FreeBSD, one
+question remains: when should the process enter capability mode?
+
+Entering too early would prevent the ELF loader, the preload library, or gawk's
+native extension from acquiring their ordinary startup resources. Entering too
+late would let the AWK program begin with ambient authority. We need a trigger
+after gawk has completed normal initialization and loaded the requested
+extension, but before it performs the transformation.
+
+We already have an operation routed through `libc_service`: `open()`. Our
+trigger is a *sentinel*, a reserved pathname whose special meaning comes from
+our filter, not from the file's contents. Gawk runs `BEGIN` rules after its
+normal startup, so we prefix the AWK program with:
+
+[source,awk]
+----
+BEGIN {
+    getline < "/dev/null/capsicum"
+    close("/dev/null/capsicum")
+}
+----
+
+The `getline` makes gawk open `/dev/null/capsicum` through its ordinary input
+redirection. The slave-side filter recognizes that exact name:
+
+[source,lua]
+----
+slave.open = [[
+local real_open, path, flags, mode = ...
+if path == "/dev/null/capsicum" then
+    C.cap_enter()
+end
+return real_open(path, flags, mode)
+]]
+----
+
+The filter calls `C.cap_enter()` for effect. It immediately proceeds to
+`real_open()` and returns that operation's result. The AWK `close()` then
+releases the sentinel. No sentinel data file needs to be authorized or supplied.
+
+This mechanism also explains the driver's platform options. The `BEGIN` rule
+uses input redirection, so the FreeBSD driver omits `-S`; Capsicum, not gawk's
+option, is the enforcement boundary. With `enable_capsicum = false` on Linux,
+the driver omits the `BEGIN` block and uses `-S` for the `argv` and library
+control runs. The extension stage cannot use `-S` because it needs dynamic
+extension loading.
+
+=== Complete and run the gawk driver
+
+The preceding snippets describe the resources discovered at each stage. Now add
+the driver that combines them. Insert these definitions in `src/init.lua`
+immediately before the command-line dispatch:
+
+[source,lua]
+----
+local function open_for_stage(stage, path, libtext_fd, readfile_fd)
+    if stage == "library" and path == fs.path.new("fixtures/libtext.awk") then
+        return libtext_fd
+    elseif stage == "extension" and path == fs.path.new("fixtures/input.txt") then
+        return readfile_fd
+    end
+    return nil
+end
+
+local function run_gawk(mode)
+    local libc_service = require "libc_service"
+    local input_fd, libtext_fd, readfile_fd
+
+    if mode == "extension" then
+        readfile_fd = fs.open("fixtures/input.txt", {"read_only"})
+    else
+        input_fd = fs.open("fixtures/input.txt", {"read_only"})
+        if mode == "library" then
+            libtext_fd = fs.open("fixtures/libtext.awk", {"read_only"})
+        end
+    end
+
+    local master, slave = libc_service.new()
+    local preload_path = system.environment.EMILUA_PRELOAD_LIBC_PATH
+
+    slave.open = [[
+    local real_open, path, flags, mode = ...
+    if path == "/dev/null/capsicum" then
+        C.cap_enter()
+    end
+    return real_open(path, flags, mode)
+    ]]
+
+    spawn(function() pcall(function()
+        while true do
+            master:receive()
+            if master.function_ ~= "open" then
+                master:use_slave_credentials()
+                goto continue
+            end
+
+            local path, flags, open_mode = master:arguments()
+            local fd = open_for_stage(mode, path, libtext_fd, readfile_fd)
+            if fd then
+                master:send_with_fds(-2, {fd})
+                fd:close()
+            else
+                master:use_slave_credentials()
+            end
+
+            ::continue::
+        end
+    end) end):detach()
+
+    local arguments = {"gawk", "-b"}
+    if mode ~= "extension" and not enable_capsicum then
+        arguments[#arguments + 1] = "-S"
+    end
+
+    if mode == "library" then
+        arguments[#arguments + 1] = "-i"
+        arguments[#arguments + 1] = "fixtures/libtext.awk"
+    elseif mode == "extension" then
+        arguments[#arguments + 1] = "-l"
+        arguments[#arguments + 1] = "readfile"
+    end
+
+    local program
+    if mode == "extension" then
+        program = [[{ print toupper(readfile("fixtures/input.txt")) }]]
+    elseif mode == "library" then
+        program = "{ print uppercase($0) }"
+    else
+        program = "{ print toupper($0) }"
+    end
+
+    if enable_capsicum then
+        program = [[BEGIN {
+            getline < "/dev/null/capsicum"
+            close("/dev/null/capsicum")
+        }]] .. program
+    end
+
+    arguments[#arguments + 1] = "-e"
+    arguments[#arguments + 1] = program
+
+    local output_reader, output_writer = pipe.pair()
+    output_writer = output_writer:release()
+
+    local options = {
+        program = "gawk",
+        arguments = arguments,
+        environment = {
+            LD_PRELOAD = preload_path,
+            EMILUA_LIBC_SERVICE_FD = "3",
+            LC_ALL = "C",
+            AWKPATH = "",
+        },
+        stdout = output_writer,
+        stderr = nil,
+        extra_fds = {
+            [3] = slave,
+        },
+    }
+    if mode ~= "extension" then
+        options.stdin = input_fd
+    end
+
+    local child = system.spawn(options)
+    output_writer:close()
+    if input_fd then
+        input_fd:close()
+    end
+
+    local buffer = byte_span.new(4096)
+    while pcall(function()
+        local count = output_reader:read_some(buffer)
+        stream.write_all(system.out, buffer:first(count))
+    end) do end
+    output_reader:close()
+
+    local status = child:wait()
+    if libtext_fd then
+        pcall(function() libtext_fd:close() end)
+    end
+    if readfile_fd then
+        pcall(function() readfile_fd:close() end)
+    end
+    return status
+end
+----
+
+Replace the existing dispatch at the end of `src/init.lua` with:
+
+[source,lua]
+----
+local arguments = system.arguments
+if arguments[3] == "gawk" then
+    run_gawk(arguments[4] or "argv")
+else
+    local script_path = arguments[3] or "scripts/uppercase.lua"
+    local input_text = arguments[4] or "Hello, Emilua"
+    run_selected_script(script_path, input_text)
+end
+----
+
+Rebuild and run each stage:
+
+[source,console]
+----
+$ mise run build
+$ ./build/text-script gawk argv
+HELLO, EMILUA
+$ ./build/text-script gawk library
+HELLO, EMILUA
+$ ./build/text-script gawk extension
+HELLO, EMILUA
+----
+
+The first stage supplies code in `argv`. The second adds one authorized AWK
+source file. The third loads gawk's existing extension and authorizes the one
+input file that `readfile()` requests.
+
+=== Review what changed between stages
+
+[cols="1,2,2,2",options="header"]
+|===
+| Stage
+| New resource discovered
+| Tool that supplies it
+| Boundary that must remain enforced
+
+| `argv` program
+| No main-script file is opened
+| Command-line arguments
+| Process and descriptor confinement
+
+| AWK library
+| Source is acquired through a path
+| `-i` plus `libc_service`
+| Only the exact library is authorized
+
+| `readfile.so`
+| An existing native extension is loaded by gawk
+| `-l` and gawk's normal extension lookup
+| `C.cap_enter()` runs after normal loading
+|===
+
+The rule to carry forward is: *when a startup fails, identify the resource
+class before changing authority.* Do not respond to a missing module, library,
+or file by granting a directory or search path. Determine whether the missing
+thing is source, a native module, a data file, or a mediated operation, then
+supply the smallest resource that lets the program work.
+
+== Review the authority budget
+
+Before moving on, follow each resource through the finished program.
+
+[cols="1,2,2",options="header"]
+|===
+| Resource | Trusted host | Script actor
+
+| Host Lua source
+| Embedded in the executable
+| Not supplied as a general filesystem tree
+
+| Script Lua source
+| Reads the user-selected file as data
+| Receives one source-cache entry and executes it
+
+| Actor channels
+| Gives the supervisor address only to trusted helpers and the caretaker; sends
+the input pipe and caretaker address to the untrusted script; accepts status
+directly and output through the caretaker
+| Receives the input pipe and caretaker address, creates the output socket
+pair, and sends its descriptor to the caretaker
+
+| Message routing
+| Distinguishes trusted status messages from caretaker-mediated output by the
+channel topology
+| Cannot impersonate the trusted status helper through the caretaker
+
+| Input and output
+| Writes input and receives the validated output descriptor from the caretaker
+before reading it
+| Reads input and writes output to the socket returned through the caretaker
+
+| Gawk executable and preload library
+| Resolves them through normal startup and passes the service slave as child FD
+3
+| Loads through `LD_PRELOAD`, with `EMILUA_LIBC_SERVICE_FD=3`
+
+| AWK library
+| Authorizes only `fixtures/libtext.awk` and returns its descriptor
+| Requests it with `-i`; other paths use restricted credentials
+
+| Native extension input
+| Opens `fixtures/input.txt` through the mediated `open()` and returns
+`readfile_fd`
+| Calls `readfile()` on that path instead of using `stdin`
+
+| Terminal
+| Retains and controls its own stdout
+| Receives no TTY descriptor
+
+| Arbitrary filesystem paths
+| Has the authority of the invoking user
+| Cannot acquire them in capability mode
+
+| Dictionary network access
+| Resolves and connects only through the narrow policy
+| Uses ordinary libc-facing operations through `libc_service`
+|===
+
+The address-reference and descriptor graph is now small enough to inspect. We
+can say not only that a script is “sandboxed,” but which concrete resources make
+it useful and which requests remain unavailable.
+
+== Recognize where this pattern applies
+
+We did not build a general script framework, and we do not need a special name
+for programs that might benefit from this pattern. Look for these properties
+instead:
+
+* some input or component is controlled by a less-trusted party;
+* the containing program possesses valuable data or authority;
+* the code handling that input or component needs only a subset of it;
+* the required resources can be granted explicitly.
+
+A chat client parsing media while holding conversation history is one example.
+A browser rendering remote content while holding unrelated credentials is
+another. An application executing a third-party text transformation is the small
+example we built here.
+
+A useful question is:
+
+[.lead]
+If this component were compromised, what else could it reach merely because of
+the program that contains it?
+
+Not every program needs an internal sandbox. If the whole program belongs to one
+trust domain and needs the same authority throughout, a simpler process or
+system-administration boundary may be sufficient.
+
+== Troubleshooting
+
+=== The script produces no output and the program waits
+
+Check channel ownership and shutdown:
+
+* the script received the input-read end and the caretaker's address;
+* the script created the output socket pair and sent one descriptor to the
+  caretaker;
+* the caretaker validated and forwarded one output message;
+* the supervisor closed the caretaker after acceptance rather than its own inbox;
+* the input writer closes its pipe after writing input;
+* the script closes its output socket after finishing;
+* input writing and output copying can progress concurrently.
+
+EOF propagation depends on all copies of the relevant pipe or socket descriptor
+being closed. If the watchdog does not fire, check that it was started before
+output acceptance and that `finished` is set only after normal EOF.
+
+=== Text appears slowly but the program does not hang
+
+Backpressure is expected when one side processes data more slowly. It bounds
+memory use; it does not require either side to accumulate the whole stream.
+Check that neither implementation accidentally introduced whole-input or
+whole-output buffering.
+
+=== The dictionary script cannot resolve or connect
+
+First distinguish service failure from policy failure:
+
+* verify that the live DICT service is reachable from the host;
+* check that the requested hostname and service are exactly `dict.org:2628`;
+* inspect which `libc_service` request reached the policy;
+* confirm that the connection address and port match the saved resolution.
+
+Do not “fix” the policy by allowing every hostname or every connection.
+
+=== The filesystem probe succeeds unexpectedly
+
+Confirm that `C.cap_enter()` runs in `subprocess.init.script` before the script
+entry module starts. Also check which actor actually ran the probe; an
+in-process or otherwise unconfined actor is not the security boundary used in
+this lesson.
+
+== Where to go next
+
+Linux readers can continue to a separate Easybox guide. Easybox supplies
+platform-specific sandbox setup; the source-cache discipline, pipe-and-socket
+protocol, streaming script, and mediation concepts remain useful. Do not treat
+this FreeBSD tutorial's `C.cap_enter()` initialization as a Linux policy.
+
+Other natural follow-up guides are:
+
+* collect and authorize multi-file script source trees;
+* add CPU, memory, and other process-level resource limits;
+* isolate a native parser and validate its replies;
+* design mediation for additional libc operations;
+* restrict descriptor rights with FreeBSD-specific APIs where portability is
+  not a goal;
+* extend these protocol and availability policies for persistent actors.
+
+Those topics deliberately did not appear in the main lesson. The completed
+exercise already provides the foundation they require.
+
+== What we built
+
+We built a one-shot third-party text-script runner that:
+
+* embeds first-party host code at build time;
+* reads external script source as data rather than executing it in the host;
+* starts a fresh subprocess actor and enters Capsicum before script startup;
+* loads a single-file script through `source_tree_cache`;
+* introduces a trusted status helper so directly handing its inbox to the
+  untrusted script would taint a shared channel;
+* uses a one-shot inbox caretaker to validate and forward output while the
+  trusted status helper uses the supervisor's inbox directly;
+* closes the caretaker after its single forward rather than closing the
+  supervisor's inbox;
+* streams ASCII transformations without whole-input or whole-output buffering;
+* applies an output limit and watchdog and distinguishes EOF from other
+  failures;
+* keeps the host's terminal descriptor away from the script;
+* demonstrates that named filesystem resources remain unavailable;
+* uses `libc_service` to support ordinary DNS and TCP operations for one
+  narrowly authorized dictionary endpoint;
+* starts gawk with `system.spawn()` and discovers the executable, preload,
+  library, loader, input, and output resources required by that legacy program;
+* mediates one AWK library by path and loads the existing `readfile.so`
+  extension through gawk's normal `-l` lookup;
+* uses a `/dev/null/capsicum` sentinel to call `C.cap_enter()` from the slave
+  after ordinary loader initialization instead of inventing another preload
+  library;
+* leaves Capsicum, not libc interposition, as the enforcement backstop.
+
+That is enough to establish the basic Emilua sandboxing workflow: package the
+code, choose the boundary, grant explicit resources, and add mediation without
+confusing compatibility with enforcement.
