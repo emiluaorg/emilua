@@ -143,6 +143,7 @@ struct ipc_actor_start_vm_request
         CAP_RESET_AMBIENT,
         CAP_SET_SECBITS,
         SYSTEM_SECCOMP_SET_MODE_FILTER,
+        SYSTEM_LANDLOCK_RESTRICT_SELF,
 #endif // BOOST_OS_LINUX
         CHDIR,
         CHROOT,

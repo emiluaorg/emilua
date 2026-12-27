@@ -1843,6 +1843,30 @@ int app_context::ipc_actor_service_main(int sockfd)
             munmap(filter, request.seccomp_set_mode_filter_mfd_size);
             continue;
         }
+        case ipc_actor_start_vm_request::SYSTEM_LANDLOCK_RESTRICT_SELF: {
+            int fds[2] = { -1, -1 };
+            char buf[1];
+
+            for (struct cmsghdr* cmsg = CMSG_FIRSTHDR(&msg) ; cmsg != NULL ;
+                 cmsg = CMSG_NXTHDR(&msg, cmsg)) {
+                if (cmsg->cmsg_level != SOL_SOCKET ||
+                    cmsg->cmsg_type != SCM_RIGHTS) {
+                    continue;
+                }
+
+                assert(sizeof(fds) == cmsg->cmsg_len - CMSG_LEN(0));
+                std::memcpy(fds, CMSG_DATA(cmsg), cmsg->cmsg_len - CMSG_LEN(0));
+                break;
+            }
+
+            if (syscall(SYS_landlock_restrict_self, fds[1], /*flags=*/0) == -1)
+                goto out_cleanup_and_return_failure;
+
+            write(fds[0], buf, 1);
+            close(fds[0]);
+            close(fds[1]);
+            continue;
+        }
 #endif // BOOST_OS_LINUX
         case ipc_actor_start_vm_request::CHDIR: {
             int fds[2] = { -1, -1 };
