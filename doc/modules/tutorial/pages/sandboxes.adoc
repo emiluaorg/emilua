@@ -13,39 +13,36 @@ Emilua - Lua execution engine
 
 endif::[]
 
-Emilua provides support for creating actors in isolated processes using
-Capsicum, FreeBSD jails, Seccomp, Linux namespaces or Landlock. The idea is to
-prevent potentially exploitable code from accessing resources beyond what has
-been explicitly handed to them. That's the basis for capability-based security
-systems, and it maps pretty well to APIs implementing the actor model such as
-Emilua.
+Emilua can create actors in isolated processes using Capsicum, FreeBSD jails,
+Seccomp, Linux namespaces, or Landlock. The goal is to prevent potentially
+exploitable code from accessing resources beyond those explicitly handed to it.
+This is the basis of capability-based security, and it maps well to actor-model
+APIs such as Emilua's.
 
 .XKCD 1200: Authorization
 image::authorization.png["If someone steals my laptop while I'm logged in, they can read my email, take my money, and impersonate me to my friends, but at least they can't install drivers without my permission.",link=https://xkcd.com/1200/]
 
-Even modern operating systems are still somehow rooted in an age where we didn't
-know how to properly partition computer resources adequately to user needs
-keeping a design focused on practical and conscious security. Several solutions
-are stacked together to somehow fill this gap and they usually work for most of
-the applications, but that's not all of them.
+Modern operating systems still carry design decisions from a time when we did
+not know how to partition computer resources adequately for users' needs while
+keeping security practical and explicit. Several solutions are usually stacked
+together to fill this gap. They work for most applications, but not for all of
+them.
 
-Consider the web browser. There is an active movement that try to push for a
-future where only the web browser exists and users will handle all of their
-communications, store & share their photos, book hotels & tickets, check their
-medical history, manage their banking accounts, and much more... all without
-ever leaving the browser. In such scenario, any protection offered by the OS to
-protect programs from each other is rendered useless! Only a single program
-exists. If a hacker exploits the right vulnerability, all of the user's data
-will be stolen. There is no real compartmentalisation.
+Consider the web browser. Users increasingly rely on it to handle their
+communications, store and share photos, book hotels and tickets, check medical
+history, manage bank accounts, and much more, all without leaving the browser.
+In such a scenario, protection offered by the OS to separate programs becomes
+ineffective: only one program is involved. If an attacker exploits the right
+vulnerability, all of the user's data may be exposed. There is no real
+compartmentalisation.
 
-The browser is part of a special class of programs. The browser is a shell. A
-shell is any interface that acts as a layer between the user and the world. The
-web browser is the shell for the www world. Www browser or not, any shell will
-face similar problems and has to be consciously designed to safely isolate
-contexts that distrust each other. The Emilua team is not aware of *anything*
-better than FreeBSD's Capsicum to do just this. In the absence of Capsicum, we
-have Linux Landlock which can be used to build something close. Browsers
-actually use Linux namespaces which are older.
+The browser belongs to a special class of programs: shells. A shell is any
+interface that acts as a layer between the user and the world. The web browser
+is the shell for the World Wide Web, but any shell faces similar problems and
+must be designed to isolate contexts that distrust each other. Of the available
+mechanisms, we consider FreeBSD's Capsicum the best fit for this task. Where
+Capsicum is unavailable, Linux Landlock can be used to build something close.
+Browsers also use Linux namespaces, which predate Landlock.
 
 == The API
 
@@ -56,18 +53,17 @@ application development, with software components running in different processes
 and communicating via message passing.
 ____
 
-The Emilua's API to spawn an actor lies within the reach of a simple function
-call:
+Emilua's API for spawning an actor requires only a simple function call:
 
 [source,lua]
 ----
 local my_channel = spawn_vm(module)
 ----
 
-Check the manual elsewhere to understand the details. As for sandboxes, the idea
-is to spawn an actor where no system resources are available (e.g. the
-filesystem is mostly empty, no network interfaces are available, no PIDs from
-other processes can be seen, ...).
+See the `spawn_vm()` reference for the details. For a sandbox, we want to spawn
+an actor with no system resources available by default (e.g. the filesystem is
+mostly empty, no network interfaces are available, and no PIDs from other
+processes can be seen).
 
 Consider the hypothetical `sandbox` class:
 
@@ -78,13 +74,13 @@ local my_channel = spawn_vm(mysandbox1:context(module))
 mysandbox1:handshake()
 ----
 
-That would be the ideal we're pursuing. Nothing other than 2 extra lines of code
-at most under your application. All complexity for creating sandboxes taken care
-of by specialized teams of security experts. The Capsicum
+That is the ideal we are pursuing: no more than two extra lines of code in the
+application, with the complexity of creating sandboxes handled by specialized
+teams of security experts. The Capsicum
 paper{_}footnote:[https://www.cl.cam.ac.uk/research/security/capsicum/papers/2010usenix-security-capsicum-website.pdf]
-released in 2010 analysed and compared different sandboxing technologies and
-showed some interesting figures. Consider the following figure that we reproduce
-here:
+published in 2010 analysed and compared different sandboxing technologies and
+presented some interesting figures. The following table reproduces one of its
+comparisons:
 
 .Sandboxing mechanisms employed by Chromium
 |===
@@ -98,59 +94,53 @@ here:
 |FreeBSD |Capsicum |100 |Capsicum sandboxing using `cap_enter`
 |===
 
-Do notice that line count is not the only metric of interest. The original paper
-accompanies a very interesting discussion detailing applicability, risks, and
-levels of security offered by each approach. Just a few years after the paper
-was released, user namespaces was merged to Linux and yet a new option for
-sandboxing is now available. Fast-forward a few more years and we also have
-Linux Landlock which is even better than Linux namespaces. Within this
-discussion, we can discard most of the approaches -- DAC-based, MAC-based, or
-too intrusive to be even possible to abstract away as a reusable component -- as
-inadequate to our endeavour.
+Line count is not the only metric of interest. The original paper also includes
+a useful discussion of the applicability, risks, and levels of security offered
+by each approach. A few years after its publication, user namespaces were merged
+into Linux, providing another sandboxing option. Later still, Linux gained
+Landlock, which is even better suited to our purposes. For this discussion, we
+can set aside approaches that are DAC-based, MAC-based, or too intrusive to
+abstract away as a reusable component.
 
-Out of them, Capsicum wins hands down. It's just as capable to isolate parts of
-an application, but with much less chance to error (for the Chromium patchset,
-it was just 100 lines of extra C code after all). Unfortunately, Capsicum is not
-available in every modern OS.
+Of the remaining mechanisms, Capsicum is the clearest fit. It can isolate parts
+of an application with less room for error in the application code; the Chromium
+patchset required only 100 lines of extra C code. Unfortunately, Capsicum is not
+available on every modern OS.
 
-Do keep in mind that this is code written by experts in their own fields, and
-their salary is nothing less than what Google can afford. 11301 lines of code
-written by a team of Google engineers for a lifetime project such as Google
-Chromium is not an investment that any project can afford. That's what the
-democratization of sandboxing technology needs to do so even small projects can
-afford them. That's why it's important to use sound models that are easy to
-analyse such as capability-based security systems. That's why it's important to
-offer an API that only adds two extra lines of code to your application. That's
-the only way to democratize access to such technology.
+Implementations such as these are written by experts in their own fields. A team
+of Google engineers can invest 11301 lines of code in a long-lived project such
+as Chromium, but most projects cannot afford that investment. Democratizing
+sandboxing technology means reducing this cost so small projects can afford it
+too. That requires sound models that are easy to analyse, such as
+capability-based security systems, and an API that adds only two extra lines of
+code to an application.
 
-NOTE: Rust programmers' vision of security is to rewrite the world in Rust, a
-rather unfeasible undertaking, and a huge waste of resources. In a similar
-fashion, Deno was released to exploit v8 as the basis for its sandboxing
-features (now they expect the world to be rewritten in TypeScript). The heart of
-Emilua's sandboxing relies on technologies that can isolate any code (e.g. C
-libraries to parse media streams).
+NOTE: One approach to security is to rewrite applications in a memory-safe
+language such as Rust, but rewriting every application and library is not always
+practical. Deno takes a different approach, using V8 as the basis for its
+sandboxing features, but expects code to run in that runtime. Emilua's
+sandboxing instead relies on technologies that can isolate existing native code
+as well, such as C libraries for parsing media streams.
 
-Back to our API, the hypothetical `sandbox` class that we showed earlier will
-have to be some library that abstracts the differences between each sandbox
-technology in the different platforms. The API that Emilua actually exposes as
-of this release abstracts all of the semantics related to actor messaging,
-work/lifetime accounting, process reaping, DoS protection, serialization, lots
-of Linux namespaces details (e.g. PID1), and much more, but it still expects you
-to actually initialize the sandbox.
+Back to our API, the hypothetical `sandbox` class would have to be implemented
+by a library that abstracts the differences between sandbox technologies on
+each platform. The API that Emilua actually exposes in this release already
+handles actor messaging, work/lifetime accounting, process reaping, DoS
+protection, serialization, many Linux namespace details (e.g. PID 1), and more.
+It still expects you to initialize the sandbox itself.
 
 == The `init.script`
 
-Every process carries associated credentials that enable operation on
-system-wide addressable objects such as filesystem objects and sockets. We setup
-a sandbox by disabling the ambient authority so the address space itself becomes
-inaccessible. Sandboxed code thus should be run only after such setup already
-completed successfully. The proper hook to perform this setup is
-`init.script`. `init.script` runs right after the process is created.
+Every process carries credentials that authorize operations on system-wide
+addressable objects such as filesystem objects and sockets. We set up a sandbox
+by removing this ambient authority so that the address space itself becomes
+inaccessible. This setup must complete successfully before any sandboxed code
+runs. The proper hook for it is `init.script`, which runs immediately after the
+process is created.
 
-After the sandboxed actor is up it can receive access to new resources through
-its inbox. If any security exploit is performed on the sandboxed code, then only
-the objects it has access to are rendered vulnerable (the damage is thus
-contained in its compartment).
+Once the sandboxed actor is running, it can receive access to new resources
+through its inbox. If an attacker exploits the sandboxed code, only the objects
+it can access are exposed, and the damage remains contained in its compartment.
 
 === Landlock (Linux)
 
@@ -186,10 +176,12 @@ spawn_vm{
 }
 ----
 
-== What we will build in this tutorial
+[id=_what_we_will_build_in_this_tutorial]
+== Build a sandboxed `text-script` runner
 
-We will build `text-script`, a command-line program that accepts a Lua script
-and some input text:
+The examples above show how to establish the boundary. We will now make that
+boundary useful by building `text-script`, a command-line program that accepts a
+Lua script and some input text:
 
 [source,console]
 ----
@@ -407,7 +399,7 @@ the `spawn_vm()` reference describes the recursive cache shape.
 
 === Start with the basic actor API
 
-At its simplest, Emilua creates an actor with one call:
+Earlier we introduced Emilua's basic actor API:
 
 [source,lua]
 ----
@@ -419,8 +411,9 @@ than shared Lua memory. That separation is useful, but it is not automatically a
 security boundary. A subprocess actor can still use the operating-system user's
 ambient authority until we restrict it.
 
-We use the table form of `spawn_vm()` to request those additional properties.
-The basic call becomes the following configuration:
+We can retain this messaging model and use the table form of `spawn_vm()` to
+request the additional properties we need. The first step is to enter Capsicum
+before the script starts.
 
 === Enter Capsicum before the script starts
 
@@ -463,15 +456,9 @@ The order is important:
 The script needs input and a way to return output. It does not need the host's
 terminal, and it does not need a general-purpose channel back to the host.
 
-[quote, "Robert N. M. Watson et al., Capsicum: practical capabilities for UNIX"]
-____
-Compartmentalised application development is, of necessity, distributed
-application development, with software components running in different
-processes and communicating via message passing.
-____
-
-The actor channel, input pipe, and output socket make that distributed
-structure concrete in our small program.
+The Capsicum paper quoted earlier describes compartmentalised application
+development as distributed application development. The actor channel, input
+pipe, and output socket make that structure concrete in our small program.
 
 === Give the script an input pipe
 
@@ -2136,4 +2123,7 @@ We built a one-shot third-party text-script runner that:
 
 That is enough to establish the basic Emilua sandboxing workflow: package the
 code, choose the boundary, grant explicit resources, and add mediation without
-confusing compatibility with enforcement.
+confusing compatibility with enforcement. This is also the model behind the
+hypothetical `sandbox` class introduced earlier. Such a library could hide
+platform-specific setup, but the principle would remain the same: restrict
+ambient authority and grant only explicitly selected resources.
