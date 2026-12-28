@@ -65,18 +65,23 @@ an actor with no system resources available by default (e.g. the filesystem is
 mostly empty, no network interfaces are available, and no PIDs from other
 processes can be seen).
 
-Consider the hypothetical `sandbox` class:
+https://gitlab.com/emilua/easybox[Easybox] provides this convenience on Linux
+and FreeBSD:
 
 [source,lua]
 ----
-local mysandbox1 = sandbox.new()
-local my_channel = spawn_vm(mysandbox1:context(module))
-mysandbox1:handshake()
+local easybox = require 'easybox'
+local my_channel = easybox.new{ module = module }
 ----
 
-That is the ideal we are pursuing: no more than two extra lines of code in the
-application, with the complexity of creating sandboxes handled by specialized
-teams of security experts. The Capsicum
+Easybox is currently experimental, but its API shows the intended separation:
+the library supplies the platform-specific sandbox initialization required by
+`spawn_vm()`, using Landlock and Seccomp on Linux and Capsicum on FreeBSD, while
+the application chooses which resources to grant explicitly.
+
+Easybox brings this ideal to Linux and FreeBSD: no more than two extra lines of
+code in the application, with the complexity of creating sandboxes handled by
+specialized teams of security experts. The Capsicum
 paper{_}footnote:[https://www.cl.cam.ac.uk/research/security/capsicum/papers/2010usenix-security-capsicum-website.pdf]
 published in 2010 analysed and compared different sandboxing technologies and
 presented some interesting figures. The following table reproduces one of its
@@ -122,12 +127,11 @@ sandboxing features, but expects code to run in that runtime. Emilua's
 sandboxing instead relies on technologies that can isolate existing native code
 as well, such as C libraries for parsing media streams.
 
-Back to our API, the hypothetical `sandbox` class would have to be implemented
-by a library that abstracts the differences between sandbox technologies on
-each platform. The API that Emilua actually exposes in this release already
-handles actor messaging, work/lifetime accounting, process reaping, DoS
-protection, serialization, many Linux namespace details (e.g. PID 1), and more.
-It still expects you to initialize the sandbox itself.
+Easybox abstracts these platform differences by building on Emilua's API. The
+API itself already handles actor messaging, work/lifetime accounting, process
+reaping, DoS protection, serialization, many Linux namespace details (e.g. PID
+1), and more. You can also initialize the sandbox directly when you need a
+custom policy, as the following examples show.
 
 == The `init.script`
 
@@ -206,16 +210,16 @@ we need it to make one of these results possible.
 ====
 We use FreeBSD and Mise throughout. Capsicum lets us establish the boundary with
 one call, keeping enforcement small enough to inspect in a tutorial. Linux users
-may resort to external libraries such as Easybox to have Capsicum behavior
-natively emulated.
+can adapt the exercise with Easybox, which uses Landlock and Seccomp to apply
+the same capability-based approach.
 ====
 
 == Before we start
 
 We need:
 
-* a supported FreeBSD environment (however it's easy to adapt the code to Linux
-  with Easybox);
+* a supported FreeBSD environment (the code can be adapted to Linux with
+  Easybox);
 * basic familiarity with a command-line shell;
 * Mise.
 
@@ -2123,7 +2127,7 @@ We built a one-shot third-party text-script runner that:
 
 That is enough to establish the basic Emilua sandboxing workflow: package the
 code, choose the boundary, grant explicit resources, and add mediation without
-confusing compatibility with enforcement. This is also the model behind the
-hypothetical `sandbox` class introduced earlier. Such a library could hide
-platform-specific setup, but the principle would remain the same: restrict
-ambient authority and grant only explicitly selected resources.
+confusing compatibility with enforcement. This is also the model behind Easybox,
+introduced earlier. Easybox hides platform-specific setup, but the principle
+remains the same: restrict ambient authority and grant only explicitly selected
+resources.
