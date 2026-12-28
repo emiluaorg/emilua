@@ -244,6 +244,7 @@ emilua = "0.12.6"
 [vars]
 source = "src"
 output = "build/text-script"
+libc_service = true
 
 [task_config]
 includes = [
@@ -279,6 +280,15 @@ The included application task catalog provides `build`, `run`, and `clean`.  Its
 `build` task embeds the current Lua sources under `src` in the executable. It
 does not package native shared libraries or other non-Lua resources. Rerun `mise
 run build` after changing source files.
+
+`libc_service = true` under `[vars]` opts in to linking `libemilua-libc-service`
+into the embedded host executable. The task catalog defaults `vars.libc_service`
+to `false` and otherwise links only `emilua_main`, which makes `spawn_vm()`
+reject `subprocess.libc_service` when we add network mediation later with
+`Operation not supported`. Linking the library only lets the host accept a
+slave handle; actors still receive mediation only when passed a non-nil
+`libc_service` value. Because it is enabled from the start, no later rebuild
+needs special flags or `mise run clean`.
 
 == Load and start the script without filesystem access
 
@@ -350,6 +360,7 @@ local time = require "time"
 local enable_capsicum = true -- Set to false on Linux
 
 local function read_script_source(path)
+    local path = fs.path.new(path)
     local fd = fs.open(path, {"read_only"})
     local reader = pipe.read_stream.new()
     reader:assign(fd)
@@ -786,14 +797,15 @@ local function spawn_output_caretaker()
 end
 
 local function receive_output(actor, caretaker)
-    local msg = inbox:receive()
-    if type(msg) == "table" and msg.kind == "status" then
-        msg = inbox:receive()
+    local ok, msg = pcall(function() return inbox:receive() end)
+    if ok and type(msg) == "table" and msg.kind == "status" then
+        -- Handle a status update from the trusted status helper.
+        ok, msg = pcall(function() return inbox:receive() end)
     end
 
-    if type(msg) ~= "table" or msg.kind ~= "output" then
-        actor:kill()
-        caretaker:kill()
+    if not ok or type(msg) ~= "table" or msg.kind ~= "output" then
+        pcall(function() actor:kill() end)
+        pcall(function() caretaker:kill() end)
         error("invalid output message")
     end
 
@@ -873,7 +885,8 @@ end
 `file_descriptor.type` reports `"socket"` for a socket. If the value is
 missing, closed, or another kind of object, the caretaker closes the received
 value when possible and finishes without forwarding it. No invalid message
-reaches the supervisor.
+reaches the supervisor. Closing that path also wakes the supervisor, which
+treats the absence of a forwarded message as an output failure.
 
 The socket-only rule is also an availability policy. Only sockets accept
 `MSG_DONTWAIT` on `recv()`, allowing a receive to return immediately when no
@@ -894,16 +907,15 @@ not its own inbox:
 [source,lua]
 ----
 local function receive_output(actor, caretaker)
-    local msg = inbox:receive()
-
-    if type(msg) == "table" and msg.kind == "status" then
+    local ok, msg = pcall(function() return inbox:receive() end)
+    if ok and type(msg) == "table" and msg.kind == "status" then
         -- Handle a status update from the trusted status helper.
-        msg = inbox:receive()
+        ok, msg = pcall(function() return inbox:receive() end)
     end
 
-    if type(msg) ~= "table" or msg.kind ~= "output" then
-        actor:kill()
-        caretaker:kill()
+    if not ok or type(msg) ~= "table" or msg.kind ~= "output" then
+        pcall(function() actor:kill() end)
+        pcall(function() caretaker:kill() end)
         error("invalid output message")
     end
 
@@ -911,6 +923,13 @@ local function receive_output(actor, caretaker)
     return msg.out
 end
 ----
+
+Guarding `inbox:receive()` matters for subprocess actors: when the caretaker
+rejects a message and exits without forwarding, the inbox has no remaining
+senders and `receive()` raises a channel error instead of returning a message.
+Catching that error lets `receive_output()` run its cleanup and raise the
+tutorial's own `invalid output message` error (and likewise bounds a second
+receive after a status message by the watchdog's close of the caretaker).
 
 The status branch shows the routing explicitly: a status message is handled as
 an update from the trusted helper, while an output message is accepted from the
@@ -954,21 +973,26 @@ leaving the output socket open. Before accepting output, start a watchdog:
 local sleep = require "time".sleep
 
 local finished = false
+local timed_out = false
 
-spawn(function()
+local watchdog = spawn(function()
     sleep(5)
 
     if not finished then
-        actor:kill()
-        caretaker:kill()
+        timed_out = true
+        pcall(function() actor:kill() end)
+        pcall(function() caretaker:kill() end)
     end
-end):detach()
+end)
 ----
 
 This is an availability timeout, not a timer used to synchronize normal message
 ordering. The normal path finishes when the supervisor reaches output EOF. The
 watchdog terminates the actor and caretaker only if that does not happen within
-the chosen bound.
+the chosen bound. Keep the fiber handle and cancel it during cleanup instead of
+detaching it: a sleeping fiber still holds the VM's work/lifetime accounting,
+so a detached watchdog would delay process exit until the timeout expires even
+after `finished` becomes true.
 
 === Stream with an output limit and real error handling
 
@@ -987,6 +1011,7 @@ output:assign(receive_output(actor, caretaker))
 
 local buffer = byte_span.new(4096)
 local received = 0
+local failure = nil
 
 while true do
     local ok, err = pcall(function()
@@ -1005,17 +1030,25 @@ while true do
     elseif err == asio_error.misc.eof then
         break
     else
-        actor:kill()
-        caretaker:kill()
+        failure = err
+        pcall(function() actor:kill() end)
+        pcall(function() caretaker:kill() end)
         break
     end
 end
 
 finished = true
+watchdog:cancel()
 output:close()
 actor:close()
 caretaker:close()
 status_helper:close()
+
+if timed_out then
+    error("watchdog timeout after 5s", 0)
+elseif failure ~= nil then
+    error(failure, 0)
+end
 ----
 
 A non-EOF read error is not normal termination. The same applies when the output
@@ -1081,6 +1114,7 @@ local function run_plugin(script_path, input_text)
     }
 
     local input, input_writer = pipe.pair()
+    input = input:release()
     local caretaker = spawn_output_caretaker()
     local status_helper = spawn_status_helper()
 
@@ -1093,19 +1127,22 @@ local function run_plugin(script_path, input_text)
     end) end):detach()
 
     local finished = false
-    spawn(function()
+    local timed_out = false
+    local watchdog = spawn(function()
         time.sleep(5)
         if not finished then
-            actor:kill()
-            caretaker:kill()
+            timed_out = true
+            pcall(function() actor:kill() end)
+            pcall(function() caretaker:kill() end)
         end
-    end):detach()
+    end)
 
     local output = unix.stream.socket.new()
     output:assign(receive_output(actor, caretaker))
 
     local buffer = byte_span.new(4096)
     local received = 0
+    local failure = nil
 
     while true do
         local ok, err = pcall(function()
@@ -1122,17 +1159,25 @@ local function run_plugin(script_path, input_text)
         elseif err == require "asio_error".misc.eof then
             break
         else
-            actor:kill()
-            caretaker:kill()
+            failure = err
+            pcall(function() actor:kill() end)
+            pcall(function() caretaker:kill() end)
             break
         end
     end
 
     finished = true
+    watchdog:cancel()
     output:close()
     actor:close()
     caretaker:close()
     status_helper:close()
+
+    if timed_out then
+        error("watchdog timeout after 5s", 0)
+    elseif failure ~= nil then
+        error(failure, 0)
+    end
 end
 local arguments = system.arguments
 local script_path = arguments[3] or "scripts/uppercase.lua"
@@ -1251,7 +1296,7 @@ input:assign(msg.in_)
 local buffer = byte_span.new(4096)
 while pcall(function()
     local count = input:read_some(buffer)
-    for i = 0, count - 1 do
+    for i = 1, count do
         buffer[i] = rot13_byte(buffer[i])
     end
     stream.write_all(output, buffer:first(count))
@@ -1560,7 +1605,28 @@ any other descriptor-based loader resources:
 
 [source,lua]
 ----
-local preload_path = system.environment.EMILUA_PRELOAD_LIBC_PATH
+local function pkg_config_variable(package, variable)
+    local reader, writer = pipe.pair()
+    writer = writer:release()
+    local child = system.spawn{
+        program = "pkg-config",
+        arguments = {"pkg-config", "--variable=" .. variable, package},
+        environment = system.environment,
+        stdout = writer,
+    }
+    writer:close()
+    local buffer = byte_span.new(4096)
+    local data = byte_span.new(0)
+    while pcall(function()
+        local count = reader:read_some(buffer)
+        data = byte_span.append(data, buffer:first(count))
+    end) do end
+    reader:close()
+    child:wait()
+    return tostring(data):gsub("%s+$", "")
+end
+
+local preload_path = pkg_config_variable("emilua_preload_libc", "libpath")
 
 local extra_fds = {
     [3] = slave,
@@ -1575,8 +1641,10 @@ local environment = {
 ----
 
 `LD_PRELOAD` names Emilua's trusted preload library. `EMILUA_LIBC_SERVICE_FD=3`
-tells that library where to find the libc_service's slave. The build supplies
-`preload_path`; gawk's normal executable and extension lookup handles the rest.
+tells that library where to find the libc_service's slave. The host reads
+`preload_path` from the `libpath` variable of the `emilua_preload_libc`
+pkg-config module, the same configuration that built the executable.
+gawk's normal executable and extension lookup handles the rest.
 
 The actual launch is:
 
@@ -1677,7 +1745,7 @@ local arguments = {
     "-l",
     "readfile",
     "-e",
-    [[{ print toupper(readfile("fixtures/input.txt")) }]],
+    [[BEGIN { print toupper(readfile("fixtures/input.txt")) }]],
 }
 ----
 
@@ -1724,13 +1792,20 @@ local real_open, path, flags, mode = ...
 if path == "/dev/null/capsicum" then
     C.cap_enter()
 end
-return real_open(path, flags, mode)
+local res, err, fd = real_open(path, flags, mode)
+if fd ~= nil then
+    return fd
+end
+return res, err
 ]]
 ----
 
-The filter calls `C.cap_enter()` for effect. It immediately proceeds to
-`real_open()` and returns that operation's result. The AWK `close()` then
-releases the sentinel. No sentinel data file needs to be authorized or supplied.
+The filter calls `C.cap_enter()` for effect. It then proceeds to
+`real_open()`. When the master answers with a descriptor, `real_open()`
+returns it as an extra value after the result and errno, so the filter
+returns the descriptor explicitly as the operation's result. The AWK
+`close()` then releases the sentinel. No sentinel data file needs to be
+authorized or supplied.
 
 This mechanism also explains the driver's platform options. The `BEGIN` rule
 uses input redirection, so the FreeBSD driver omits `-S`; Capsicum, not gawk's
@@ -1756,43 +1831,76 @@ local function open_for_stage(stage, path, libtext_fd, readfile_fd)
     return nil
 end
 
+local function authorized_path(stage, path)
+    if stage == "library" then
+        return path == fs.path.new("fixtures/libtext.awk")
+    elseif stage == "extension" then
+        return path == fs.path.new("fixtures/input.txt")
+    end
+    return false
+end
+
 local function run_gawk(mode)
     local libc_service = require "libc_service"
     local input_fd, libtext_fd, readfile_fd
 
     if mode == "extension" then
-        readfile_fd = fs.open("fixtures/input.txt", {"read_only"})
+        readfile_fd = fs.open(fs.path.new("fixtures/input.txt"), {"read_only"})
     else
-        input_fd = fs.open("fixtures/input.txt", {"read_only"})
+        input_fd = fs.open(fs.path.new("fixtures/input.txt"), {"read_only"})
         if mode == "library" then
-            libtext_fd = fs.open("fixtures/libtext.awk", {"read_only"})
+            libtext_fd = fs.open(fs.path.new("fixtures/libtext.awk"), {"read_only"})
         end
     end
 
     local master, slave = libc_service.new()
-    local preload_path = system.environment.EMILUA_PRELOAD_LIBC_PATH
+    local preload_path = pkg_config_variable("emilua_preload_libc", "libpath")
 
     slave.open = [[
     local real_open, path, flags, mode = ...
     if path == "/dev/null/capsicum" then
         C.cap_enter()
     end
-    return real_open(path, flags, mode)
+    local res, err, fd = real_open(path, flags, mode)
+    if fd ~= nil then
+        return fd
+    end
+    return res, err
     ]]
 
     spawn(function() pcall(function()
         while true do
             master:receive()
-            if master.function_ ~= "open" then
-                master:use_slave_credentials()
-                goto continue
-            end
-
-            local path, flags, open_mode = master:arguments()
-            local fd = open_for_stage(mode, path, libtext_fd, readfile_fd)
-            if fd then
-                master:send_with_fds(-2, {fd})
-                fd:close()
+            local path = (master:arguments())
+            if master.function_ == "open" then
+                local fd = open_for_stage(mode, path, libtext_fd, readfile_fd)
+                if fd then
+                    master:send_with_fds(-2, {fd})
+                    fd:close()
+                else
+                    master:use_slave_credentials()
+                end
+            elseif (
+                master.function_ == "stat" or master.function_ == "lstat"
+            ) and authorized_path(mode, path) then
+                -- gawk's readfile extension stats the file before opening it.
+                local st = fs.status(path)
+                master:send{
+                    dev = 0,
+                    ino = 0,
+                    mode = st.mode,
+                    type = st.type,
+                    nlink = 1,
+                    uid = 0,
+                    gid = 0,
+                    rdev = 0,
+                    size = fs.file_size(path),
+                    atime = fs.last_write_time(path),
+                    mtime = fs.last_write_time(path),
+                    ctime = fs.last_write_time(path),
+                    blksize = 4096,
+                    blocks = 0,
+                }
             else
                 master:use_slave_credentials()
             end
@@ -1816,7 +1924,7 @@ local function run_gawk(mode)
 
     local program
     if mode == "extension" then
-        program = [[{ print toupper(readfile("fixtures/input.txt")) }]]
+        program = [[BEGIN { print toupper(readfile("fixtures/input.txt")) }]]
     elseif mode == "library" then
         program = "{ print uppercase($0) }"
     else
@@ -2048,7 +2156,8 @@ Check channel ownership and shutdown:
 
 EOF propagation depends on all copies of the relevant pipe or socket descriptor
 being closed. If the watchdog does not fire, check that it was started before
-output acceptance and that `finished` is set only after normal EOF.
+output acceptance and that `finished` and `watchdog:cancel()` are set only after
+the read loop finishes.
 
 === Text appears slowly but the program does not hang
 
