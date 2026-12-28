@@ -110,6 +110,75 @@ you may have no other choice.
 Emilua offers xref:ref:stream.scanner.adoc[stream.scanner(3em)] for generic
 formatted textual input.
 
+Unlike raw `read_some()` calls, `stream.scanner` keeps surplus bytes read past
+a separator and uses them to complete the next record. The complete example
+below splits one record across two socket writes and leaves the last record
+without a trailing separator:
+
+[source,lua]
+----
+local stream = require "stream"
+local unix = require "unix"
+local asio_error = require "asio_error"
+
+local tx, rx = unix.stream.socket.pair()
+spawn(function()
+    -- Split one record across two writes and leave the last record without
+    -- a trailing newline.
+    stream.write_all(tx, "first line\nsec")
+    stream.write_all(tx, "ond line\nthird line (no newline)")
+    tx:close()
+end):detach()
+
+local scanner = stream.scanner.new{
+    stream = rx,
+    record_separator = "\n", -- the default
+}
+
+while true do
+    local ok, record = pcall(scanner.get_line, scanner)
+    if not ok then
+        if record == asio_error.misc.eof then
+            break -- No buffered bytes remain and no more will arrive.
+        end
+        error(record)
+    end
+
+    local kind = #scanner.record_terminator > 0 and "delimiter" or "eof"
+    print(scanner.record_number .. " (" .. kind .. "): " .. tostring(record))
+end
+rx:close()
+----
+
+The output is:
+
+[source,text]
+----
+1 (delimiter): first line
+2 (delimiter): second line
+3 (eof): third line (no newline)
+----
+
+When a newline-terminated record is found, `record_terminator` holds the
+separator (`"\n"` above). On EOF with non-empty unterminated bytes still
+buffered, `get_line()` returns those bytes once as a final record and sets
+`record_terminator` to an empty string (an empty `byte_span` if the separator
+was a regex). Only the next call—when nothing remains buffered—raises
+xref:ref:asio_error.adoc[`asio_error.misc.eof`], which is also the error
+raised by socket reads at EOF. The `pcall()` loop above compares that error
+object with `==` to separate normal end-of-input from other failures.
+
+Keep two storage details in mind. The returned `byte_span` (or table of
+`byte_span` fields when `field_separator` is set) is a view into the scanner's
+internal buffer, not a copy. Convert it with `tostring()` or copy it before
+calling `get_line()` again, because compacting buffered data for the next
+record can overwrite the previous slice's contents. Records can grow their
+buffer up to `max_record_size` (64 KiB by default); a record that reaches that
+limit without a separator fails with an `EMSGSIZE` (`message_size`) error.
+For CRLF protocols such as HTTP or SMTP, pass `record_separator = "\r\n"`,
+and prefer string separators over regexes that can match an incomplete prefix
+before the rest of the separator arrives.
+
 == Composed operations
 
 As it may already be clear by now, many algorithms are compositions of raw IO
@@ -153,9 +222,9 @@ happens, you might end up in the following state:
 hide footbox
 
 participant "fiber A" as A
-participant "write_all(A)" as WA
+participant "write_all in fiber A" as WA
 participant "fiber B" as B
-participant "write_all(B)" as WB
+participant "write_all in fiber B" as WB
 participant stream
 
 A -> WA : stream, M1
@@ -166,26 +235,27 @@ B -> WB : stream, M2
 activate WB
 WB -> stream : write_some(M2)
 
-stream --> WA : N1 < size(M1)
+stream --> WA : N1 (N1 < size(M1))
 WA -> stream : write_some(M1:sub(1 + N1))
 
 stream --> WB : M2 complete
 WB --> B : return
 deactivate WB
 
-stream --> WA : M1 remainder complete
-WA --> A : return
+stream --> WA : size(M1) - N1
+WA --> A : size(M1)
 deactivate WA
 @enduml
 ....
 
-In other words, one of the messages didn't fit in the kernel buffer, then
-`stream.write_all()` retried the operation to drain the buffer. However there
-was already another in-flight write operation, and it was scheduled first than
-`buf1:sub(N1))`. The end result will be a stream where the second message is
-inserted in the middle of another message (a corrupt stream):
+In other words, `M1` didn't fit whole in the kernel buffer. To finish buffer
+draining, `stream.write_all()` retried the write with the unsent suffix
+(`M1:sub(1 + N1)`). However, another in-flight write operation (`M2`) was
+scheduled ahead of that retry, and its bytes reached the stream before the
+retry's bytes. The result is `M2` inserted between the head and tail of `M1`
+(a corrupt stream):
 
-[ditaa, corrupt_stream_on_composed_short_reads_result]
+[ditaa, corrupt_stream_on_composed_short_writes_result]
 ....
 +------------+----+------------+
 |            :    :            |
@@ -206,7 +276,7 @@ stream:
 scope(function()
     stream_write_mtx:lock()
     scope_cleanup_push(function() stream_write_mtx:unlock() end)
-    stream.write_all(stream, event_json)
+    stream.write_all(sock, event_json) -- sock is the shared socket
 end)
 ----
 
@@ -229,6 +299,90 @@ that don't overlap each other. For instance, you can use `stream.read_all()` and
 won't perform concurrent `write_some()` calls nor concurrent `read_some()`
 calls.
 
+== Combining delimited headers with raw body reads
+
+Layering strategies often alternate. After parsing text headers with a
+scanner, a `Content-Length` body is a fixed-length byte sequence—and on a
+keep-alive connection, bytes belonging to the next message's headers may
+already have been read from the socket into the scanner's buffer. Calling
+xref:ref:stream.read_all.adoc[`stream.read_all()`] directly on the socket at
+that point would skip those already-buffered bytes.
+
+Only one reader may operate on the socket at a time, so do this handoff after
+`get_line()` returns the last header line rather than running it concurrently
+with other reads. Call `remove_line()` once to discard that final header line
+from the scanner's current buffer, then inspect `buffer()`:
+
+[source,lua]
+----
+local stream = require "stream"
+local unix = require "unix"
+
+local function read_body(sock, scanner, body_size)
+    -- Call right after get_line() returned the last header line.
+    scanner:remove_line()
+
+    local buffered = scanner:buffer()
+    local copied = math.min(#buffered, body_size)
+    local body = byte_span.new(body_size)
+    body:first(copied):copy(buffered:first(copied))
+
+    if copied < body_size then
+        stream.read_all(sock, body:sub(1 + copied, body_size))
+    end
+
+    if #buffered > copied then
+        -- Keep bytes already read past the body for the next message.
+        scanner:set_buffer(buffered:sub(1 + copied))
+    else
+        -- All buffered bytes were consumed; give the scanner an empty
+        -- buffer with non-zero capacity for future reads.
+        scanner:set_buffer(byte_span.new(0, 4096))
+    end
+    return body
+end
+
+local tx, rx = unix.stream.socket.pair()
+spawn(function()
+    stream.write_all(tx, "length=11\n\nhello worldlength=4\n\npong")
+    tx:close()
+end):detach()
+
+local scanner = stream.scanner.new{stream = rx}
+
+for i = 1, 2 do
+    local body_size
+    while true do
+        local header = tostring(scanner:get_line())
+        if header == "" then break end
+        body_size = tonumber(header:match("^length=(%d+)$"))
+    end
+
+    local body = read_body(rx, scanner, body_size)
+    print(tostring(body))
+end
+rx:close()
+----
+
+The output is:
+
+[source,text]
+----
+hello world
+pong
+----
+
+The helper above first fills as much of the body as possible from bytes the
+scanner already read, then reads only the remaining bytes from the socket. Any
+bytes beyond the body are handed back to the scanner with `set_buffer()` so
+the next header loop sees them. In `set_buffer()`, the slice's length (after
+`offset`, which defaults to `1`) specifies how much data is already buffered,
+while its capacity specifies the space available for future reads. That is why
+the branch with nothing left to keep passes `byte_span.new(0, 4096)`: zero
+buffered bytes, but non-zero capacity. Passing an empty span of capacity `0`
+would make the next `get_line()` fail immediately when trying to grow a
+zero-sized buffer.
+
 == Why EOF is an error
 
 Same rationale as
@@ -241,6 +395,74 @@ Boost.Asio{_}footnote:[<https://www.boost.org/doc/libs/1_81_0/doc/html/boost_asi
   finish early due to EOF).
 * An EOF error may be used to distinguish the end of a stream from a successful
   read of size 0.
+
+`stream.read_all()` only returns normally once its buffer is full. If EOF
+arrives earlier, the exception raised by `read_some()` propagates instead of
+returning a partial count. Compare the caught error object with
+xref:ref:asio_error.adoc[`asio_error.misc.eof`] rather than comparing error
+message strings (see the xref:tutorial:errors.adoc[Errors tutorial] for the
+error table layout). A zero-length `byte_span` is a special case: `read_all()`
+skips its loop and returns `0` immediately without performing any read.
+
+When a peer responds only after observing end-of-input, calling `close()` on a
+full-duplex socket would also shut down our receive side and cancel outstanding
+reads. On TCP and UNIX stream sockets, `shutdown("send")` closes only our send
+side, letting the peer observe EOF while we can still read its response:
+
+[source,lua]
+----
+local stream = require "stream"
+local unix = require "unix"
+local asio_error = require "asio_error"
+
+local client, server = unix.stream.socket.pair()
+
+spawn(function()
+    local buf = byte_span.new(64)
+    local chunks = {}
+
+    while true do
+        local ok, err = pcall(function()
+            local n = server:read_some(buf)
+            chunks[#chunks + 1] = tostring(buf:first(n))
+        end)
+        if ok then
+            -- Keep reading until the client's write side closes.
+        elseif err == asio_error.misc.eof then
+            break
+        else
+            error(err)
+        end
+    end
+
+    stream.write_all(server, "received: " .. table.concat(chunks))
+    server:close()
+end):detach()
+
+stream.write_all(client, "hello from client")
+client:shutdown("send") -- Peer sees EOF; we can still read its response.
+
+local expected = "received: hello from client"
+local reply = byte_span.new(#expected)
+stream.read_all(client, reply)
+print(tostring(reply))
+client:close()
+----
+
+The output is:
+
+[source,text]
+----
+received: hello from client
+----
+
+In this example `server` reads until `asio_error.misc.eof` and then writes its
+reply, which is possible because the client half-closed only its send side.
+Using `shutdown("send")` (or `"both"`) is also a common way to unblock a peer
+that is itself blocked in a read-until-EOF loop. For `tls.socket`, TLS runs its
+own encrypted record protocol above the transport socket, so follow TLS close
+and handshake rules rather than treating transport-level `shutdown()` as a
+substitute for TLS close notifications.
 
 == See also
 
